@@ -57,6 +57,7 @@ a `DiscoveryReport`. The report includes:
 - whether each scan completed or was stopped by a resource limit;
 - native-table and interesting header-row candidates;
 - required and optional header evidence with physical coordinates and raw labels;
+- stop marker evidence for candidates with a resolved marker boundary;
 - candidate match counts, proximity distances, selection state, and stable rejection reasons;
 - the final `MatchSet` and its diagnostics.
 
@@ -66,23 +67,49 @@ scan-cell limit. An incomplete report is marked on its corresponding `SheetScan`
 
 ## Header-discovered body bounds
 
-The header row is followed downward through the selected columns. A row is blank for boundary
-purposes only when all selected columns have no stored value. Discovery stops after the configured
-number of consecutive blank rows and excludes trailing blank rows. Internal blank rows remain in
-the extracted table.
+Header-inferred queries default to stopping after two consecutive blank rows.
+`BodyPolicy.until_blank_rows()` sets the length of that run. A row is blank for boundary purposes
+when all selected columns have no stored value. Discovery trims trailing blank rows and retains
+internal blank rows. `BodyPolicy.last_populated()` scans through the last populated row across
+the selected columns. `BodyPolicy.through_row()` uses a caller-supplied bottom row, which must
+fall inside `within` when supplied. Present optional columns participate in selected-column
+boundary detection.
 
-Header-inferred queries expose three explicit boundary policies:
+`BodyPolicy.stop_before(marker, columns=...)` and `BodyPolicy.stop_at(marker, columns=...)` locate
+one text marker for each complete header candidate. The marker must be a string that remains
+nonempty after normalization. Discovery compares the entire cell text with the marker using the
+same NFKC, separator, whitespace, and case normalization as headers and text anchors. Only text
+cells are eligible. Formula, numeric, date, boolean, and error cells are excluded.
 
-1. stop after a configured run of blank rows across the selected columns;
-2. continue through the last populated row in the selected columns;
-3. use a caller-supplied bottom row.
+Marker scanning starts on the first row after the header and continues through the candidate's
+allowed bottom scan row. The query's sheet and `within` range constrain the scan. Without
+`within`, the worksheet's apparent bounds apply. The default `columns=None` searches every
+physical column in the scan rectangle. An explicit nonempty sequence of physical Excel column
+letters restricts the search, independently of the selected output columns. Column letters are
+stored in uppercase, and invalid or duplicate letters are rejected. Every explicit marker
+column must lie inside the horizontal bounds of `within` when supplied. Conflicts produce the
+query's invalid-query diagnostic with the worksheet and range.
 
-Optional columns that are present participate in boundary detection. Native Excel Tables ignore
-these policies and retain their authored data boundaries. A caller-supplied bottom row must not
-fall outside `within` when that search constraint is present.
+`stop_before` excludes the marker row and ends on the last row before it with a stored value in
+a selected column. It trims blank rows immediately before the marker, preserves internal blank
+rows, and yields an empty body if no selected value follows the header before the marker.
+`stop_at` includes every row through the marker, including intervening blank rows. Both policies
+retain the query's selected columns, output order, and adjacency rules. A marker outside those
+columns can determine the final row while the table rectangle, extracted values, and records
+follow the selected columns. A successful match and its discovery candidate carry optional
+`stop_marker` evidence with the cell coordinate and raw authored text.
 
-Worksheet dimensions are scan bounds and resource-limit inputs, not evidence that the bounded
-rectangle is a table.
+Exactly one matching marker cell is required. A missing marker rejects the candidate with
+`STOP_MARKER_NOT_FOUND` at the header anchor and includes the searched rectangle in the message.
+Multiple matching cells reject the candidate with `AMBIGUOUS_STOP_MARKER` at a matching cell
+and list the matched addresses. Discovery reports the corresponding `MISSING_STOP_MARKER` or
+`AMBIGUOUS_STOP_MARKER` candidate reason. Marker rejection rules apply without any fallback body
+policy. Discovery applies `near` after resolving body boundaries and retains its existing
+ambiguity, scan, candidate, match, and cooperative cancellation rules.
+
+Native Excel Tables, explicit A1 ranges, and defined-name extraction retain their authored
+boundaries. Worksheet dimensions bound scans and resource estimates. Table identification
+requires separate evidence.
 
 ## Headerless data
 
@@ -188,6 +215,7 @@ an authored row boundary. Otherwise, the label is a semantic anchor: following r
 section until the next requested section anchor, the configured blank-row boundary, an explicit
 bottom row, or the last populated selected row. Section labels are propagated only in the result;
 the workbook is never modified. Individual row identifiers are never propagated into blank cells.
+Marker policies are unsupported for matrix section discovery and produce `INVALID_MATRIX_QUERY`.
 
 When no identifier-column override is supplied, discovery considers columns between the section
 anchor and the first value column. It selects the uniquely densest populated candidate across the
@@ -255,6 +283,10 @@ Data starts immediately below the header band. Within the repeated-header cap an
 scope, use the selected columns and existing `BodyPolicy`; the default is two blank rows.
 `last_populated()` also obeys the cap. An explicit `through_row()` that crosses it or
 lies outside the scan range produces `MULTILEVEL_BODY_BOUNDARY_CONFLICT`.
+Both marker policies search below the entire header band and strictly before the next repeated
+header. A missing or ambiguous marker within that limit rejects the candidate. The selected
+columns and header paths remain in the output, and the match preserves the marker's coordinate
+and raw text as `stop_marker` evidence.
 `near` uses Manhattan distance to complete match rectangles; ties remain ambiguous.
 
 Results preserve typed `CellData`, source columns, and each header label's actual source

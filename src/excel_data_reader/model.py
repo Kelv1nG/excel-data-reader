@@ -43,6 +43,8 @@ class BodyPolicyMode(StrEnum):
     BLANK_ROWS = "blank_rows"
     LAST_POPULATED = "last_populated"
     EXPLICIT = "explicit"
+    STOP_BEFORE = "stop_before"
+    STOP_AT = "stop_at"
 
 
 class CandidateReason(StrEnum):
@@ -50,6 +52,8 @@ class CandidateReason(StrEnum):
     MISSING_REQUIRED_HEADERS = "missing_required_headers"
     NON_ADJACENT_COLUMNS = "non_adjacent_columns"
     EXPLICIT_BOTTOM_BEFORE_HEADER = "explicit_bottom_before_header"
+    MISSING_STOP_MARKER = "missing_stop_marker"
+    AMBIGUOUS_STOP_MARKER = "ambiguous_stop_marker"
     SHADOWED_BY_NATIVE_TABLE = "shadowed_by_native_table"
     FARTHER_FROM_NEAR = "farther_from_near"
     CANDIDATE_LIMIT = "candidate_limit"
@@ -69,13 +73,15 @@ class MatrixBoundarySource(StrEnum):
 class BodyPolicy:
     """Choose how a header-discovered table body ends.
 
-    Native Excel Tables always keep their authored boundary. These policies are
-    used only for tables inferred from a worksheet header row.
+    Native Excel Tables always keep their authored boundary. Marker policies
+    apply to ordinary and multilevel header-inferred bodies.
     """
 
     mode: BodyPolicyMode = BodyPolicyMode.BLANK_ROWS
     blank_rows: int = 2
     bottom_row: int | None = None
+    marker: str | None = None
+    marker_columns: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize the mode and reject inconsistent boundary settings."""
@@ -88,6 +94,44 @@ class BodyPolicy:
                 raise ValueError("explicit body policy requires a positive bottom_row")
         elif self.bottom_row is not None:
             raise ValueError("bottom_row is only valid for the explicit body policy")
+
+        if self.mode in (BodyPolicyMode.STOP_BEFORE, BodyPolicyMode.STOP_AT):
+            if not isinstance(self.marker, str) or not normalize_header(self.marker):
+                raise ValueError("marker must be nonempty text after normalization")
+            columns = self._marker_columns_tuple(self.marker_columns)
+            if columns is not None:
+                normalized_columns = []
+                for column in columns:
+                    if (
+                        not isinstance(column, str)
+                        or not 1 <= len(column) <= 3
+                        or not column.isascii()
+                        or not column.isalpha()
+                        or (len(column) == 3 and column.upper() > "XFD")
+                    ):
+                        raise ValueError(f"invalid Excel marker column {column!r}")
+                    normalized_columns.append(column.upper())
+                if len(set(normalized_columns)) != len(normalized_columns):
+                    raise ValueError("marker columns must be unique")
+                object.__setattr__(self, "marker_columns", tuple(normalized_columns))
+        elif self.marker is not None or self.marker_columns is not None:
+            raise ValueError("marker and marker_columns require a marker body policy")
+
+    @staticmethod
+    def _marker_columns_tuple(columns: Sequence[str] | None) -> tuple[str, ...] | None:
+        """Freeze optional marker columns and reject non-sequence or empty input.
+
+        Args:
+            columns: Physical Excel column letters, or None to search every scan column.
+        """
+
+        if columns is None:
+            return None
+        if not isinstance(columns, Sequence) or isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("marker columns must be a sequence of Excel column letters")
+        if not columns:
+            raise ValueError("marker columns must contain at least one Excel column letter")
+        return tuple(columns)
 
     @classmethod
     def until_blank_rows(cls, count: int = 2) -> BodyPolicy:
@@ -114,6 +158,34 @@ class BodyPolicy:
         """
 
         return cls(BodyPolicyMode.EXPLICIT, bottom_row=bottom_row)
+
+    @classmethod
+    def stop_before(cls, marker: str, *, columns: Sequence[str] | None = None) -> BodyPolicy:
+        """End a discovered body before the marker row and trim trailing blanks.
+
+        Args:
+            marker: Authored text to match after exact normalization.
+            columns: Physical Excel columns to search, or None to search every scan column.
+        """
+
+        return cls(
+            BodyPolicyMode.STOP_BEFORE,
+            marker=marker,
+            marker_columns=cls._marker_columns_tuple(columns),
+        )
+
+    @classmethod
+    def stop_at(cls, marker: str, *, columns: Sequence[str] | None = None) -> BodyPolicy:
+        """End a discovered body at the marker row, including that row.
+
+        Args:
+            marker: Authored text to match after exact normalization.
+            columns: Physical Excel columns to search, or None to search every scan column.
+        """
+
+        return cls(
+            BodyPolicyMode.STOP_AT, marker=marker, marker_columns=cls._marker_columns_tuple(columns)
+        )
 
 
 @dataclass(frozen=True)
@@ -457,6 +529,14 @@ class HeaderEvidence:
 
 
 @dataclass(frozen=True)
+class StopMarkerEvidence:
+    """Preserve the physical coordinate and raw authored text of a matched stop marker."""
+
+    coordinate: Coordinate
+    raw_text: str
+
+
+@dataclass(frozen=True)
 class SheetScan:
     sheet: str
     bounds: Rectangle | None
@@ -477,6 +557,7 @@ class DiscoveryCandidate:
     reasons: tuple[CandidateReason, ...] = ()
     name: str | None = None
     distance_from_near: int | None = None
+    stop_marker: StopMarkerEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -601,6 +682,7 @@ class TableMatch:
     header_row: int | None = None
     name: str | None = None
     diagnostics: tuple[Diagnostic, ...] = ()
+    stop_marker: StopMarkerEvidence | None = None
 
     @property
     def range(self) -> str:
