@@ -1,6 +1,13 @@
 import pytest
 
-from excel_data_reader import BodyPolicy, DiagnosticCode, MultiLevelTableQuery, Rectangle
+from excel_data_reader import (
+    BodyPolicy,
+    Coordinate,
+    DiagnosticCode,
+    MultiLevelTableQuery,
+    Rectangle,
+    StopMarkerEvidence,
+)
 from excel_data_reader import _multilevel as engine
 from excel_data_reader._multilevel import discover_sheet
 from tests.test_multilevel_headers import layout
@@ -120,6 +127,55 @@ def test_explicit_bottom_cannot_cross_repetition_or_scope():
             d.code is DiagnosticCode.MULTILEVEL_BODY_BOUNDARY_CONFLICT for d in result.diagnostics
         )
         assert all(m.header_bounds.top != 1 for m in result.matches)
+
+
+def test_marker_after_repeated_header_cannot_bound_the_earlier_body():
+    cells, merges = repeated()
+    cells[3, 4] = "END"
+    cells[7, 4] = "END"
+    cells[11, 4] = "END"
+
+    result = discover(
+        cells,
+        merges,
+        headers=(("Sales Report", "Online", "New"),),
+        width=4,
+        body=BodyPolicy.stop_at("end"),
+    )
+
+    assert result.is_complete and result.candidate_count == 2
+    match = result.require_one()
+    assert (match.data_start_row, match.data_end_row) == (10, 11)
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(11, 4), "END")
+    (diagnostic,) = result.diagnostics
+    assert diagnostic.code is DiagnosticCode.STOP_MARKER_NOT_FOUND
+    assert (diagnostic.sheet, diagnostic.address) == ("Report", "A1")
+    assert "A4:D6" in diagnostic.message
+
+
+def test_more_than_one_marker_in_a_multilevel_body_rejects_the_candidate():
+    cells, merges, _ = layout()
+    cells.update({(4, 4): "END", (5, 3): "end"})
+
+    result = discover(cells, merges, width=4, body=BodyPolicy.stop_before("end"))
+
+    assert result.is_complete and result.candidate_count == 1
+    assert not result.matches
+    (diagnostic,) = result.diagnostics
+    assert diagnostic.code is DiagnosticCode.AMBIGUOUS_STOP_MARKER
+    assert (diagnostic.sheet, diagnostic.address) == ("Report", "D4")
+    assert "D4, C5" in diagnostic.message
+
+
+def test_exclusive_marker_can_leave_an_empty_multilevel_body():
+    cells, merges, _ = layout()
+    cells[4, 1] = "END"
+
+    match = discover(cells, merges, body=BodyPolicy.stop_before("end")).require_one()
+
+    assert match.is_empty
+    assert match.range == "A1:C3"
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(4, 1), "END")
 
 
 def test_cancellation_propagates():

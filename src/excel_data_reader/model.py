@@ -320,7 +320,7 @@ class MatrixQuery:
         aliases: Alternate exact-normalized labels keyed by a declared section.
         sheet: Optional exact worksheet name used to limit discovery.
         within: Optional finite A1 rectangle used to limit discovery and scan cost.
-        body: Boundary policy used when a section label has no vertical merge.
+        body: Blank-row, last-populated, or explicit fallback for an unmerged section label.
         header_rows: Optional one-based row override with one row per header level.
         identifier_column: Optional one-based index or Excel column letters identifying
             the row-key column.
@@ -414,6 +414,19 @@ class MatrixQuery:
         if isinstance(values, str):
             return (values,)
         return tuple(str(value) for value in values)
+
+
+def _column_index(letters: str) -> int:
+    """Convert validated uppercase Excel letters to a one-based column index.
+
+    Args:
+        letters: Validated uppercase physical column letters.
+    """
+
+    index = 0
+    for letter in letters:
+        index = index * 26 + ord(letter) - ord("A") + 1
+    return index
 
 
 def _column_letters(index: int) -> str:

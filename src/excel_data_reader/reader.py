@@ -17,7 +17,7 @@ from openpyxl.worksheet.table import Table
 from openpyxl.worksheet.worksheet import Worksheet
 
 from excel_data_reader._multilevel import discover_sheet
-from excel_data_reader._stop_markers import find_stop_markers
+from excel_data_reader._stop_markers import find_stop_markers, stop_marker_diagnostic
 from excel_data_reader.diagnostics import (
     Diagnostic,
     DiagnosticCode,
@@ -67,6 +67,7 @@ from excel_data_reader.model import (
     ValueMode,
     WorkbookFormat,
     WorkbookInventory,
+    _column_index,
 )
 from excel_data_reader.multilevel import (
     MultiLevelTableData,
@@ -80,7 +81,6 @@ _OOXML_MAX_ROW = 1_048_576
 _OOXML_MAX_COLUMN = 16_384
 _XLS_MAX_ROW = 65_536
 _XLS_MAX_COLUMN = 256
-_MARKER_ADDRESS_CHECKPOINT_INTERVAL = 256
 
 
 @dataclass(frozen=True)
@@ -981,7 +981,7 @@ class ExcelReader:
         return RowBlockData(match, tuple(rows))
 
     def find_multilevel_tables(self, query: MultiLevelTableQuery) -> MultiLevelTableMatchSet:
-        """Find independent tables with declared header depth and authored merge paths.
+        """Find tables with declared header depth and independently resolved body bounds.
 
         Args:
             query: Required labels or complete paths, header depth, scope, and body policy.
@@ -997,6 +997,12 @@ class ExcelReader:
             )
         within = self._coerce_query_rectangle(query.within, sheet=query.sheet)
         near = self._coerce_query_coordinate(query.near, sheet=query.sheet)
+        self._compile_marker_columns(
+            query.body,
+            within=within,
+            sheet=query.sheet,
+            code=DiagnosticCode.INVALID_MULTILEVEL_QUERY,
+        )
         worksheets = (
             (self._sheet(query.sheet),)
             if query.sheet is not None
@@ -1037,6 +1043,7 @@ class ExcelReader:
                 query=query,
                 max_candidates=max(0, self.max_candidates - candidate_count),
                 checkpoint=self._checkpoint,
+                text_at=partial(self._stop_marker_text_at, worksheet),
             )
             candidate_count += result.candidate_count
             diagnostics.extend(result.diagnostics)
@@ -2263,7 +2270,7 @@ class ExcelReader:
 
         if policy.marker_columns is None:
             return None
-        columns = tuple(column_index_from_string(letter) for letter in policy.marker_columns)
+        columns = tuple(map(_column_index, policy.marker_columns))
         if within is not None and any(
             not within.left <= column <= within.right for column in columns
         ):
@@ -2310,28 +2317,17 @@ class ExcelReader:
             sheet: Worksheet containing the rejected candidate.
         """
 
-        if hits:
-            addresses: list[str] = []
-            for index, hit in enumerate(hits):
-                if index % _MARKER_ADDRESS_CHECKPOINT_INTERVAL == 0:
-                    self._checkpoint()
-                addresses.append(hit.coordinate.a1)
-            locations = ", ".join(addresses)
-            return CandidateReason.AMBIGUOUS_STOP_MARKER, Diagnostic(
-                DiagnosticCode.AMBIGUOUS_STOP_MARKER,
-                f"multiple stop marker cells matched at {locations}",
-                sheet=sheet,
-                address=hits[0].coordinate.a1,
-            )
-        if columns and header.row < scan_bounds.bottom:
-            area = Rectangle(header.row + 1, min(columns), scan_bounds.bottom, max(columns)).a1
-        else:
-            area = f"an empty range below {header.a1} within {scan_bounds.a1}"
-        return CandidateReason.MISSING_STOP_MARKER, Diagnostic(
-            DiagnosticCode.STOP_MARKER_NOT_FOUND,
-            f"no stop marker matched in {area}",
+        reason = (
+            CandidateReason.AMBIGUOUS_STOP_MARKER if hits else CandidateReason.MISSING_STOP_MARKER
+        )
+        return reason, stop_marker_diagnostic(
+            hits=hits,
+            header=header,
+            first_row=header.row + 1,
+            scan_bounds=scan_bounds,
+            columns=columns,
             sheet=sheet,
-            address=header.a1,
+            checkpoint=self._checkpoint,
         )
 
     def _compile_table_query(self, query: TableQuery) -> tuple[_HeaderField, ...]:
@@ -2411,12 +2407,23 @@ class ExcelReader:
         self,
         query: MatrixQuery,
     ) -> tuple[_MatrixSectionField, ...]:
-        """Normalize matrix sections and reject aliases with ambiguous ownership.
+        """Validate matrix body policies and compile section labels and aliases.
 
         Args:
-            query: Matrix query whose section labels and aliases are compiled.
+            query: Matrix query with the body policy, section labels, and aliases.
         """
 
+        if query.body.mode in (BodyPolicyMode.STOP_BEFORE, BodyPolicyMode.STOP_AT):
+            raise ExcelDataReaderError(
+                Diagnostic(
+                    DiagnosticCode.INVALID_MATRIX_QUERY,
+                    "marker body policies are unsupported for matrix queries",
+                    sheet=query.sheet,
+                    address=query.within.a1
+                    if isinstance(query.within, Rectangle)
+                    else query.within,
+                )
+            )
         sections = tuple(str(section) for section in query.sections)
         normalized = tuple(normalize_header(section) for section in sections)
         field_by_name = {name: index for index, name in enumerate(normalized)}

@@ -7,12 +7,14 @@ from openpyxl import Workbook
 
 from excel_data_reader import (
     BodyPolicy,
+    Coordinate,
     DiagnosticCode,
     ExcelDataReaderError,
     ExcelReader,
     FormulaValue,
     MultiLevelTableQuery,
     Rectangle,
+    StopMarkerEvidence,
     ValueMode,
     to_jsonable,
 )
@@ -20,11 +22,13 @@ from tests.test_multilevel_discovery import repeated
 from tests.test_multilevel_headers import layout
 
 
-def workbook_path(tmp_path, kind="plain", suffix=".xlsx"):
+def workbook_path(tmp_path, kind="plain", suffix=".xlsx", *, extra_values=None):
     values, merges = repeated() if kind == "repeated" else layout(kind)[:2]
     if kind != "repeated":
         data_row = 5 if kind == "four" else 4
         values.update({(data_row, 1): 1001, (data_row, 2): 5, (data_row, 3): 7})
+    if extra_values:
+        values.update(extra_values)
     path = tmp_path / ("headers" + suffix)
     if suffix == ".xls":
         xlwt = pytest.importorskip("xlwt")
@@ -101,6 +105,87 @@ def test_near_filter_runs_after_repeated_header_cap(tmp_path):
             MultiLevelTableQuery(("Sales Report",), 3, near="A1")
         )
     assert result.require_one().data_end_row == 6
+
+
+@pytest.mark.parametrize("suffix", [".xlsx", ".xls"])
+@pytest.mark.parametrize(
+    ("policy", "end", "values"),
+    [
+        (BodyPolicy.stop_before, 6, ((1001,), (None,), (2002,))),
+        (BodyPolicy.stop_at, 8, ((1001,), (None,), (2002,), (None,), (None,))),
+    ],
+)
+def test_marker_bounds_use_physical_columns_without_changing_projection(
+    tmp_path, suffix, policy, end, values
+):
+    raw_marker = "\uff25\uff2e\uff24_of-table"
+    path = workbook_path(
+        tmp_path,
+        suffix=suffix,
+        extra_values={
+            (5, 2): "END OF TABLE",
+            (6, 1): 2002,
+            (8, 4): raw_marker,
+            (9, 1): 3003,
+        },
+    )
+    query = MultiLevelTableQuery(
+        (("Sales Report", "col1"),),
+        3,
+        sheet="Report",
+        within="A1:D9",
+        body=policy("end of table", columns=("d",)),
+    )
+
+    with ExcelReader.open(path) as reader:
+        match = reader.find_multilevel_tables(query).require_one()
+        table = reader.extract_multilevel_table(match)
+
+    assert match.range == f"A1:C{end}"
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(8, 4), raw_marker)
+    assert [column.path for column in table.columns] == [("Sales Report", "col1")]
+    assert [row.cells[0].address for row in table.rows] == [f"A{row}" for row in range(4, end + 1)]
+    assert table.values == values
+
+
+@pytest.mark.parametrize("marker", ['="END"', "#N/A"])
+def test_only_authored_text_can_stop_multilevel_table(tmp_path, marker):
+    path = tmp_path / "marker-types.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Parent"])
+    sheet.append(["Leaf"])
+    sheet.append([1, marker])
+    sheet.append([2, marker])
+    sheet["B4"].data_type = "s"
+    book.save(path)
+    book.close()
+    query = MultiLevelTableQuery((("Parent", "Leaf"),), 2, body=BodyPolicy.stop_at(marker))
+
+    with ExcelReader.open(path, value_mode=ValueMode.CACHED) as reader:
+        match = reader.find_multilevel_tables(query).require_one()
+
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(4, 2), marker)
+
+
+def test_multilevel_marker_columns_must_lie_within_scope(tmp_path):
+    query = MultiLevelTableQuery(
+        ("Sales Report",),
+        3,
+        sheet="Report",
+        within="A1:C4",
+        body=BodyPolicy.stop_at("end", columns=("D",)),
+    )
+
+    with (
+        ExcelReader.open(workbook_path(tmp_path)) as reader,
+        pytest.raises(ExcelDataReaderError) as captured,
+    ):
+        reader.find_multilevel_tables(query)
+
+    diagnostic = captured.value.diagnostics[0]
+    assert diagnostic.code is DiagnosticCode.INVALID_MULTILEVEL_QUERY
+    assert (diagnostic.sheet, diagnostic.address) == ("Report", "A1:C4")
 
 
 def test_typed_values_and_merge_placeholders(tmp_path):
