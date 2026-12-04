@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from openpyxl import Workbook
 
 from excel_data_reader.cli import main
@@ -128,3 +129,89 @@ def test_find_command_supports_legacy_xls(capsys) -> None:
 
     assert exit_code == 0
     assert "Legacy Orders!A4:G8" in captured.out
+
+
+@pytest.mark.parametrize(
+    ("mode", "column_options", "last_row"),
+    [("stop-before", ["--stop-columns", "a, d"], 4), ("stop-at", [], 6)],
+)
+def test_find_command_resolves_marker_body(
+    tmp_path: Path, capsys, mode: str, column_options: list[str], last_row: int
+) -> None:
+    path = tmp_path / "markers.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["ID", None, "Amount"])
+    sheet.append(["A", None, 1])
+    if column_options:
+        sheet["B3"] = "End_Table"
+    sheet["A4"] = "B"
+    sheet["C4"] = 2
+    sheet["D6"] = "End_Table"
+    sheet["A7"] = "C"
+    workbook.save(path)
+    workbook.close()
+
+    exit_code = main(
+        [
+            "find",
+            str(path),
+            "--headers",
+            "amount,id",
+            "--body",
+            mode,
+            "--stop-marker",
+            "end-table",
+            *column_options,
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert not captured.err
+    payload = json.loads(captured.out)
+    match = payload["result"]["matches"][0]
+    assert match["data_end_row"] == last_row
+    assert [column["source_column"] for column in match["columns"]] == [3, 1]
+    assert match["stop_marker"] == {"coordinate": {"row": 6, "column": 4}, "raw_text": "End_Table"}
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--body", "stop-before"], "requires --stop-marker"),
+        (["--body", "stop-at", "--stop-marker", "_ -"], "marker must be nonempty"),
+        (["--stop-marker", "end"], "--stop-marker requires"),
+        (["--body", "last-populated", "--stop-columns", "D"], "--stop-columns requires"),
+        (
+            ["--body", "stop-at", "--stop-marker", "end", "--bottom-row", "20"],
+            "--bottom-row requires --body explicit",
+        ),
+        (
+            ["--body", "stop-before", "--stop-marker", "end", "--blank-rows", "2"],
+            "--blank-rows requires --body blank-rows",
+        ),
+        (
+            ["--body", "stop-before", "--stop-marker", "end", "--stop-columns", "D1"],
+            "invalid Excel marker column",
+        ),
+        (
+            ["--body", "stop-at", "--stop-marker", "end", "--stop-columns", "A,a"],
+            "marker columns must be unique",
+        ),
+        (
+            ["--body", "stop-at", "--stop-marker", "end", "--stop-columns", "A,,D"],
+            "invalid Excel marker column",
+        ),
+    ],
+)
+def test_find_command_rejects_invalid_marker_options_before_opening(
+    tmp_path: Path, capsys, options: list[str], message: str
+) -> None:
+    exit_code = main(["find", str(tmp_path / "absent.xlsx"), "--headers", "id", *options])
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert message in captured.err
+    assert not captured.out

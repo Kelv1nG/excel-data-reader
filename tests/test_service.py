@@ -11,6 +11,7 @@ from excel_data_reader import (
     AnalysisOperation,
     AnalysisRequest,
     AnalysisStatus,
+    BodyPolicy,
     DiagnosticCode,
     TableQuery,
     analyze_workbook,
@@ -18,6 +19,23 @@ from excel_data_reader import (
 
 ROOT = Path(__file__).parents[1]
 WORKBOOKS = ROOT / "examples" / "workbooks"
+
+
+@pytest.fixture
+def marker_workbook(tmp_path: Path) -> Path:
+    path = tmp_path / "markers.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["ID", None, "Amount"])
+    sheet.append(["A", None, 10])
+    sheet["B3"] = "End_Table"
+    sheet["A4"] = "B"
+    sheet["C4"] = 20
+    sheet["D6"] = "End_Table"
+    sheet["A7"] = "C"
+    workbook.save(path)
+    workbook.close()
+    return path
 
 
 def test_inventory_analysis_has_a_versioned_path_safe_contract() -> None:
@@ -55,6 +73,68 @@ def test_find_analysis_can_include_bounded_rows_and_typed_values() -> None:
         "$type": "datetime",
         "value": "2026-03-01T00:00:00",
     }
+
+
+@pytest.mark.parametrize(
+    ("policy", "mode", "expected_values"),
+    [
+        (
+            BodyPolicy.stop_before("end-table", columns=("a", "d")),
+            "stop_before",
+            [[10, "A"], [None, None], [20, "B"]],
+        ),
+        (
+            BodyPolicy.stop_at("end-table", columns=("a", "d")),
+            "stop_at",
+            [[10, "A"], [None, None], [20, "B"], [None, None], [None, None]],
+        ),
+    ],
+)
+def test_find_analysis_serializes_marker_policy_and_evidence(
+    marker_workbook: Path, policy: BodyPolicy, mode: str, expected_values: list[list[object]]
+) -> None:
+    query = TableQuery(("amount", "id"), body=policy)
+    request = AnalysisRequest.find_tables(query, include_rows=True)
+
+    response = analyze_workbook(marker_workbook, request)
+    payload = json.loads(response.to_json())
+
+    assert response.status is AnalysisStatus.SUCCESS
+    assert payload["status"] == "success"
+    discovery = payload["discovery"]
+    body = discovery["query"]["body"]
+    assert body["mode"] == mode
+    assert body["marker"] == "end-table"
+    assert body["marker_columns"] == ["A", "D"]
+    marker = {"coordinate": {"row": 6, "column": 4}, "raw_text": "End_Table"}
+    assert discovery["candidates"][0]["stop_marker"] == marker
+    assert discovery["result"]["matches"][0]["stop_marker"] == marker
+    table = payload["tables"][0]
+    assert table["match"]["stop_marker"] == marker
+    assert [column["source_column"] for column in table["match"]["columns"]] == [3, 1]
+    assert table["total_row_count"] == len(expected_values)
+    assert [[cell["value"] for cell in row["cells"]] for row in table["rows"]] == expected_values
+    assert payload["schema_version"] == "1.2"
+
+
+@pytest.mark.parametrize(
+    ("marker", "code"),
+    [
+        ("absent", DiagnosticCode.STOP_MARKER_NOT_FOUND),
+        ("end-table", DiagnosticCode.AMBIGUOUS_STOP_MARKER),
+    ],
+)
+def test_find_analysis_preserves_no_match_for_unresolved_marker(
+    marker_workbook: Path, marker: str, code: DiagnosticCode
+) -> None:
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_before(marker))
+    request = AnalysisRequest.find_tables(query, include_rows=True)
+
+    response = analyze_workbook(marker_workbook, request)
+
+    assert response.status is AnalysisStatus.NO_MATCH
+    assert not response.tables
+    assert code in {diagnostic.code for diagnostic in response.diagnostics}
 
 
 def test_find_analysis_returns_no_match_without_throwing() -> None:

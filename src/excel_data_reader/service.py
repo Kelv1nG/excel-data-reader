@@ -41,7 +41,7 @@ from excel_data_reader.security import (
 )
 from excel_data_reader.serialization import JSON_VALUE_SCHEMA_VERSION, to_json
 
-ANALYSIS_SCHEMA_VERSION = "1.1"
+ANALYSIS_SCHEMA_VERSION = "1.2"
 
 
 class AnalysisOperation(StrEnum):
@@ -151,7 +151,7 @@ class AnalysisResponse:
     inspection: WorkbookInspection | None = None
 
     def to_json(self, *, indent: int | None = None) -> str:
-        """Serialize the complete response using the stable typed-value schema.
+        """Serialize the response with typed values and any stop marker evidence.
 
         Args:
             indent: Number of spaces used for pretty-printing, or ``None`` for

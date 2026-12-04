@@ -56,11 +56,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     find.add_argument(
         "--body",
-        choices=("blank-rows", "last-populated", "explicit"),
+        choices=("blank-rows", "last-populated", "explicit", "stop-before", "stop-at"),
         default="blank-rows",
     )
-    find.add_argument("--blank-rows", type=int, default=2)
+    find.add_argument(
+        "--blank-rows", type=int, help="consecutive blank rows to stop at (default: 2)"
+    )
     find.add_argument("--bottom-row", type=int)
+    find.add_argument("--stop-marker", metavar="TEXT", help="cell text for a marker body boundary")
+    find.add_argument(
+        "--stop-columns", metavar="A,D", help="comma-separated physical columns to search"
+    )
     find.add_argument("--json", action="store_true", dest="as_json")
     return parser
 
@@ -99,13 +105,29 @@ def _body_policy(args: argparse.Namespace) -> BodyPolicy:
         args: Parsed command-line namespace containing body options.
     """
 
+    if args.bottom_row is not None and args.body != "explicit":
+        raise ValueError("--bottom-row requires --body explicit")
+    if args.body in ("stop-before", "stop-at"):
+        if args.stop_marker is None:
+            raise ValueError(f"--body {args.body} requires --stop-marker")
+        if args.blank_rows is not None:
+            raise ValueError("--blank-rows requires --body blank-rows")
+        columns = (
+            tuple(column.strip() for column in args.stop_columns.split(","))
+            if args.stop_columns is not None
+            else None
+        )
+        create_policy = BodyPolicy.stop_before if args.body == "stop-before" else BodyPolicy.stop_at
+        return create_policy(args.stop_marker, columns=columns)
+
+    if args.stop_marker is not None:
+        raise ValueError("--stop-marker requires --body stop-before or stop-at")
+    if args.stop_columns is not None:
+        raise ValueError("--stop-columns requires --body stop-before or stop-at")
     if args.body == "blank-rows":
-        if args.bottom_row is not None:
-            raise ValueError("--bottom-row requires --body explicit")
-        return BodyPolicy.until_blank_rows(args.blank_rows)
+        blank_rows = 2 if args.blank_rows is None else args.blank_rows
+        return BodyPolicy.until_blank_rows(blank_rows)
     if args.body == "last-populated":
-        if args.bottom_row is not None:
-            raise ValueError("--bottom-row requires --body explicit")
         return BodyPolicy.last_populated()
     if args.bottom_row is None:
         raise ValueError("--body explicit requires --bottom-row")

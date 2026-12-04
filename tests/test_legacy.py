@@ -120,7 +120,7 @@ def test_xls_path_analysis_uses_the_versioned_service_contract() -> None:
         AnalysisRequest.find_tables(_query(), include_rows=True),
     )
 
-    assert response.schema_version == ANALYSIS_SCHEMA_VERSION == "1.1"
+    assert response.schema_version == ANALYSIS_SCHEMA_VERSION == "1.2"
     assert response.status is AnalysisStatus.SUCCESS
     assert response.inspection is not None
     assert response.inspection.format is WorkbookFormat.LEGACY_XLS

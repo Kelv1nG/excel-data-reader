@@ -345,7 +345,7 @@ raise the limit deliberately.
 
 ## Platform analysis contract
 
-`analyze_workbook()` and `analyze_workbook_bytes()` expose analysis schema `1.1`. Each
+`analyze_workbook()` and `analyze_workbook_bytes()` expose analysis schema `1.2`. Each
 `AnalysisResponse` includes the typed-value schema version, request identifier, sanitized source
 name, operation, status, diagnostics, and any inventory, discovery, extracted-table, or archive
 inspection result produced before completion. Host paths are never part of the response.
@@ -353,6 +353,14 @@ inspection result produced before completion. Host paths are never part of the r
 The inventory operation returns workbook-authored structure. The table-finding operation uses the
 same `TableQuery` and explainable discovery semantics as `ExcelReader.explain()`. Row extraction is
 opt-in and bounded by `max_output_rows`; ambiguous results are never extracted implicitly.
+Discovery JSON includes the `marker` and `marker_columns` fields in the query's body policy.
+Discovery candidates and table matches include nullable `stop_marker` evidence. When present,
+the evidence holds the marker's physical `coordinate` and authored `raw_text`.
+
+The `find` CLI accepts `--body stop-before` and `--body stop-at`. These modes require
+`--stop-marker TEXT` and accept `--stop-columns A,D` to search specific physical Excel columns.
+Marker options are exclusive to the marker modes. `--blank-rows` and `--bottom-row` cannot be
+combined with a marker mode. Invalid option combinations are rejected before workbook discovery.
 
 Stable statuses are `success`, `no_match`, `ambiguous`, `rejected`, `error`, `cancelled`, and
 `timeout`. Expected policy, workbook, and reader failures are represented as response diagnostics
