@@ -177,6 +177,46 @@ def test_find_command_resolves_marker_body(
     assert match["stop_marker"] == {"coordinate": {"row": 6, "column": 4}, "raw_text": "End_Table"}
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+def test_find_command_returns_two_for_incomplete_marker_discovery(
+    tmp_path: Path, capsys, as_json: bool
+) -> None:
+    path = tmp_path / "marker-candidate-limit.xlsx"
+    workbook = Workbook()
+    first = workbook.active
+    first.title = "First"
+    first.append(["ID"])
+    first.append(["A"])
+    first.append(["End"])
+    missing = workbook.create_sheet("Missing Marker")
+    for _ in range(99):
+        missing.append(["ID"])
+    last = workbook.create_sheet("Beyond Limit")
+    last.append(["ID"])
+    last.append(["B"])
+    last.append(["End"])
+    workbook.save(path)
+    workbook.close()
+
+    args = ["find", str(path), "--headers", "id", "--body", "stop-at", "--stop-marker", "end"]
+    if as_json:
+        args.append("--json")
+    exit_code = main(args)
+    captured = capsys.readouterr()
+
+    assert not captured.err
+    if as_json:
+        result = json.loads(captured.out)["result"]
+        assert [match["sheet"] for match in result["matches"]] == ["First"]
+        limit = next(d for d in result["diagnostics"] if d["code"] == "SCAN_LIMIT_EXCEEDED")
+        assert limit["sheet"] == "Beyond Limit"
+    else:
+        assert "Matches (1):" in captured.out
+        assert "First!A1:A3" in captured.out
+        assert "SCAN_LIMIT_EXCEEDED: Beyond Limit!A1" in captured.out
+    assert exit_code == 2
+
+
 @pytest.mark.parametrize(
     ("options", "message"),
     [

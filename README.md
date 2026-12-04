@@ -413,8 +413,9 @@ excel-data-reader find examples/workbooks/marker_boundaries.xlsx `
 `--body stop-before` and `--body stop-at` require `--stop-marker`. Omit `--stop-columns` to
 search every physical column within the scan bounds.
 
-`find` exits with `0` for one match, `2` for no match or invalid input, and `3` for ambiguity. JSON
-output serializes the same public inventory and discovery-report models used by Python callers.
+`find` exits with `0` for one match, `2` for no match, invalid input, or incomplete discovery,
+and `3` for ambiguity. JSON output serializes the same public inventory and discovery-report
+models used by Python callers.
 
 ## Other deterministic entry points
 

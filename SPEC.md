@@ -365,6 +365,8 @@ The `find` CLI accepts `--body stop-before` and `--body stop-at`. These modes re
 `--stop-marker TEXT` and accept `--stop-columns A,D` to search specific physical Excel columns.
 Marker options are exclusive to the marker modes. `--blank-rows` and `--bottom-row` cannot be
 combined with a marker mode. Invalid option combinations are rejected before workbook discovery.
+If discovery returns `SCAN_LIMIT_EXCEEDED`, `find` prints the discovery report and exits with
+code `2` even when the report retains provisional matches.
 
 Stable statuses are `success`, `no_match`, `ambiguous`, `rejected`, `error`, `cancelled`, and
 `timeout`. Expected policy, workbook, and reader failures are represented as response diagnostics

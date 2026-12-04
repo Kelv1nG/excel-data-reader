@@ -7,7 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from excel_data_reader.diagnostics import ExcelDataReaderError
+from excel_data_reader.diagnostics import DiagnosticCode, ExcelDataReaderError
 from excel_data_reader.model import (
     BodyPolicy,
     DiscoveryReport,
@@ -237,7 +237,7 @@ def _inspect(args: argparse.Namespace) -> int:
 
 
 def _find(args: argparse.Namespace) -> int:
-    """Execute table discovery and map match cardinality to an exit code.
+    """Print the discovery report and return an exit code for its outcome.
 
     Args:
         args: Parsed find-subcommand arguments.
@@ -250,6 +250,10 @@ def _find(args: argparse.Namespace) -> int:
         print(to_json(report, indent=2))
     else:
         _print_report(args.workbook, report)
+    if any(
+        diagnostic.code is DiagnosticCode.SCAN_LIMIT_EXCEEDED for diagnostic in report.diagnostics
+    ):
+        return 2
     if len(report.selected_matches) == 1:
         return 0
     return 2 if not report.selected_matches else 3
