@@ -8,8 +8,8 @@ separate from the ignored discussion demos in `excel_workbooks/`.
 
 These examples pair small Python programs with real `.xlsx` and `.xls` workbooks under
 `workbooks/`. The workbooks are checked in so each script runs immediately. `build_workbooks.py`
-recreates the four original table-oriented fixtures with OpenPyXL and xlwt; the sectioned-matrix
-fixture is retained as a checked-in layout example.
+recreates the table-oriented fixtures with OpenPyXL and xlwt. The sectioned-matrix fixture is
+retained as a checked-in layout example.
 
 For a function-oriented recipe guide covering most public entry points, see [`usage.md`](usage.md).
 The runnable [`api_recipes.py`](api_recipes.py) module contains parameterized versions of those
@@ -29,9 +29,11 @@ uv run python examples/05_explain_query.py
 uv run python examples/06_platform_upload.py
 uv run python examples/07_legacy_xls.py
 uv run python examples/08_sectioned_matrix.py
+uv run python examples/09_multilevel_tables.py
+uv run python examples/10_marker_boundaries.py
 ```
 
-Rebuild all workbooks:
+Rebuild the table-oriented fixtures:
 
 ```powershell
 uv run python examples/build_workbooks.py
@@ -184,6 +186,19 @@ The matrix examples are split into:
 - `choose_a_body_policy_for_an_unmerged_section()` for alternate row boundaries;
 - `produce_long_records()` for analytical storage; and
 - `produce_wide_records()` for one row per identifier.
+
+## 10. Marker boundaries
+
+Workbook `workbooks/marker_boundaries.xlsx` contains a blank row inside the order data, a blank
+row after the last order, and the marker `End of orders` in D9.
+
+`10_marker_boundaries.py` uses two policies on the same header-inferred table:
+
+- `BodyPolicy.stop_before("end_of_orders")` searches all physical columns, keeps the internal
+  blank row 6, and ends at row 7 before the blank separator.
+- `BodyPolicy.stop_at("end_of_orders", columns=("D",))` searches column D and includes every row
+  through row 9. The output contains only the selected order ID and amount columns, so the
+  marker row has two blank values.
 
 ## Reusable API recipes
 

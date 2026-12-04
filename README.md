@@ -155,12 +155,22 @@ omitted otherwise. Aliases still use exact normalized matching—there is no fuz
 `within` restricts the scan to one A1 rectangle, and `near` retains only the closest match; an
 equal-distance tie remains explicit ambiguity.
 
-Header-inferred tables support three body policies:
+Header-inferred tables support these body policies:
 
 - `BodyPolicy.until_blank_rows(2)` stops after a consecutive blank-row run across the selected
-  columns;
-- `BodyPolicy.last_populated()` uses the last populated row in the selected columns;
+  columns.
+- `BodyPolicy.last_populated()` uses the last populated row in the selected columns.
 - `BodyPolicy.through_row(500)` uses a caller-supplied bottom row.
+- `BodyPolicy.stop_before("end_of_orders")` excludes the marker row and trims blank rows
+  immediately before it while preserving internal blank rows.
+- `BodyPolicy.stop_at("end_of_orders", columns=("D",))` includes every row through the marker,
+  including blank rows, and returns only the query's selected columns.
+
+Marker policies match the full normalized text of exactly one cell below the header. Omit
+`columns` to search every physical column in the scan rectangle, or supply Excel column
+letters to restrict the search. In the `stop_at` example, column D can determine the final row
+even when the query selects only columns A and B. See the runnable
+[`examples/10_marker_boundaries.py`](examples/10_marker_boundaries.py).
 
 Native Excel Tables always retain their authored boundaries.
 
@@ -391,7 +401,17 @@ excel-data-reader find orders.xlsx `
   --within A1:M5000 `
   --near A20 `
   --json
+
+excel-data-reader find examples/workbooks/marker_boundaries.xlsx `
+  --headers "order id,amount" `
+  --sheet "Marker Boundaries" `
+  --body stop-at `
+  --stop-marker "end_of_orders" `
+  --stop-columns D
 ```
+
+`--body stop-before` and `--body stop-at` require `--stop-marker`. Omit `--stop-columns` to
+search every physical column within the scan bounds.
 
 `find` exits with `0` for one match, `2` for no match or invalid input, and `3` for ambiguity. JSON
 output serializes the same public inventory and discovery-report models used by Python callers.
@@ -437,7 +457,7 @@ demonstrating:
 
 - native Excel Table extraction;
 - normalized header discovery across non-adjacent columns;
-- blank-row tolerance;
+- blank-row tolerance and text marker boundaries.
 - explicit blank-separated row-block discovery with shared headers;
 - rectangular defined names;
 - headerless ranges and sparse sheet reads;

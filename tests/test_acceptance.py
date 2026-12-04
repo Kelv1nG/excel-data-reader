@@ -38,6 +38,11 @@ def _load_cases() -> tuple[tuple[Path, Mapping[str, Any]], ...]:
 
 
 def _body(value: Mapping[str, Any] | None) -> BodyPolicy:
+    """Build a discovery body policy from an optional manifest entry.
+
+    Args:
+        value: Policy mode and arguments from the manifest, or None for the default.
+    """
     if value is None:
         return BodyPolicy()
     mode = BodyPolicyMode(value["mode"])
@@ -45,6 +50,10 @@ def _body(value: Mapping[str, Any] | None) -> BodyPolicy:
         return BodyPolicy.until_blank_rows(int(value.get("blank_rows", 2)))
     if mode is BodyPolicyMode.LAST_POPULATED:
         return BodyPolicy.last_populated()
+    if mode is BodyPolicyMode.STOP_BEFORE:
+        return BodyPolicy.stop_before(value["marker"], columns=value.get("columns"))
+    if mode is BodyPolicyMode.STOP_AT:
+        return BodyPolicy.stop_at(value["marker"], columns=value.get("columns"))
     return BodyPolicy.through_row(int(value["bottom_row"]))
 
 

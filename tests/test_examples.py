@@ -19,6 +19,7 @@ def test_example_generator_builds_all_workbooks(tmp_path: Path) -> None:
         "scattered_headers.xlsx",
         "named_and_headerless.xlsx",
         "legacy_scattered.xls",
+        "marker_boundaries.xlsx",
     ]
     assert all(path.exists() for path in paths)
 
@@ -84,6 +85,7 @@ def test_all_example_scripts_run() -> None:
         "07_legacy_xls.py",
         "08_sectioned_matrix.py",
         "09_multilevel_tables.py",
+        "10_marker_boundaries.py",
         "api_recipes.py",
     ):
         completed = subprocess.run(
