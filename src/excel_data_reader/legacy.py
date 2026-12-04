@@ -133,6 +133,10 @@ def _copy_sheet(
                 column=column_index + 1,
                 value=_cell_value(source_book, source_cell),
             )
+            if source_cell.ctype == xlrd.XL_CELL_TEXT:
+                target_cell.data_type = "s"
+            elif source_cell.ctype == xlrd.XL_CELL_ERROR:
+                target_cell.data_type = "e"
             number_format = _number_format(source_book, source_cell.xf_index)
             if number_format:
                 target_cell.number_format = number_format

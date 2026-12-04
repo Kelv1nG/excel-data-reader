@@ -328,15 +328,18 @@ def _analyze_path(
                 raise AssertionError("validated find_tables request has no query")
             discovery = reader.explain(request.query)
             match_count = len(discovery.selected_matches)
+            incomplete = any(d.code is Code.SCAN_LIMIT_EXCEEDED for d in discovery.diagnostics)
             status = (
-                AnalysisStatus.NO_MATCH
+                AnalysisStatus.ERROR
+                if incomplete
+                else AnalysisStatus.NO_MATCH
                 if match_count == 0
                 else AnalysisStatus.AMBIGUOUS
                 if match_count > 1
                 else AnalysisStatus.SUCCESS
             )
             tables: tuple[ExtractedTable, ...] = ()
-            if request.include_rows and match_count == 1:
+            if request.include_rows and status is AnalysisStatus.SUCCESS:
                 table = reader.extract(discovery.selected_matches[0])
                 rows = table.rows[: request.max_output_rows]
                 tables = (

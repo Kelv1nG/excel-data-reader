@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+import pytest
 import xlwt
 
 from excel_data_reader import (
@@ -112,6 +113,43 @@ def test_xls_reader_resolves_marker_boundaries(tmp_path: Path) -> None:
         == at.stop_marker
         == StopMarkerEvidence(Coordinate(6, 4), "\uff25\uff2e\uff24_table")
     )
+
+
+@pytest.mark.parametrize("marker", ["=END", "#N/A"])
+def test_xls_marker_matches_authored_text_that_resembles_a_formula_or_error(
+    tmp_path: Path, marker: str
+) -> None:
+    path = tmp_path / "legacy-text-marker.xls"
+    workbook = xlwt.Workbook()
+    sheet = workbook.add_sheet("Markers")
+    sheet.write(0, 0, "ID")
+    sheet.write(1, 0, "L-001")
+    sheet.write(2, 0, marker)
+    sheet.row(3).set_cell_error(0, "#N/A!")
+    workbook.save(str(path))
+
+    with ExcelReader.open(path, value_mode="both") as reader:
+        result = reader.query_tables(TableQuery(("id",), body=BodyPolicy.stop_at(marker)))
+        match = result.require_one()
+        table = reader.extract(match)
+
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(3, 1), marker)
+    assert table.values == (("L-001",), (marker,))
+
+
+def test_xls_marker_excludes_real_error_cells(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-error-marker.xls"
+    workbook = xlwt.Workbook()
+    sheet = workbook.add_sheet("Markers")
+    sheet.write(0, 0, "ID")
+    sheet.row(1).set_cell_error(0, "#N/A!")
+    workbook.save(str(path))
+
+    with ExcelReader.open(path) as reader:
+        result = reader.query_tables(TableQuery(("id",), body=BodyPolicy.stop_at("#N/A")))
+
+    assert not result.matches
+    assert result.diagnostics[0].code is DiagnosticCode.STOP_MARKER_NOT_FOUND
 
 
 def test_xls_path_analysis_uses_the_versioned_service_contract() -> None:

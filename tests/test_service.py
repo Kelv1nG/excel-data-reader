@@ -13,6 +13,8 @@ from excel_data_reader import (
     AnalysisStatus,
     BodyPolicy,
     DiagnosticCode,
+    ExcelDataReaderError,
+    ExcelReader,
     TableQuery,
     analyze_workbook,
 )
@@ -33,6 +35,25 @@ def marker_workbook(tmp_path: Path) -> Path:
     sheet["C4"] = 20
     sheet["D6"] = "End_Table"
     sheet["A7"] = "C"
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
+@pytest.fixture
+def marker_candidate_limit_workbook(tmp_path: Path) -> Path:
+    path = tmp_path / "marker-candidate-limit.xlsx"
+    workbook = Workbook()
+    first = workbook.active
+    first.title = "First"
+    first.append(["ID"])
+    first.append(["A"])
+    first.append(["End"])
+    workbook.create_sheet("Missing Marker").append(["ID"])
+    last = workbook.create_sheet("Beyond Limit")
+    last.append(["ID"])
+    last.append(["B"])
+    last.append(["End"])
     workbook.save(path)
     workbook.close()
     return path
@@ -135,6 +156,39 @@ def test_find_analysis_preserves_no_match_for_unresolved_marker(
     assert response.status is AnalysisStatus.NO_MATCH
     assert not response.tables
     assert code in {diagnostic.code for diagnostic in response.diagnostics}
+
+
+def test_match_set_require_one_rejects_a_provisional_marker_match(
+    marker_candidate_limit_workbook: Path,
+) -> None:
+    query = TableQuery(("id",), body=BodyPolicy.stop_at("End"))
+
+    with ExcelReader.open(marker_candidate_limit_workbook, max_candidates=2) as reader:
+        result = reader.query_tables(query)
+
+    assert [match.sheet for match in result.matches] == ["First"]
+    with pytest.raises(ExcelDataReaderError) as exc_info:
+        result.require_one()
+    assert exc_info.value.diagnostics[0].code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
+    assert exc_info.value.diagnostics[0].sheet == "Beyond Limit"
+
+
+@pytest.mark.parametrize("include_rows", [False, True])
+def test_find_analysis_returns_error_for_a_provisional_marker_match(
+    marker_candidate_limit_workbook: Path, include_rows: bool
+) -> None:
+    query = TableQuery(("id",), body=BodyPolicy.stop_at("End"))
+    request = AnalysisRequest.find_tables(query, include_rows=include_rows)
+
+    response = analyze_workbook(marker_candidate_limit_workbook, request, max_candidates=2)
+
+    assert response.status is AnalysisStatus.ERROR
+    assert not response.tables
+    assert response.discovery is not None
+    assert [match.sheet for match in response.discovery.selected_matches] == ["First"]
+    limit = next(d for d in response.diagnostics if d.code is DiagnosticCode.SCAN_LIMIT_EXCEEDED)
+    assert limit.sheet == "Beyond Limit"
+    assert limit.address == "A1"
 
 
 def test_find_analysis_returns_no_match_without_throwing() -> None:

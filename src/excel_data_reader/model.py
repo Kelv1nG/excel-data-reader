@@ -716,8 +716,15 @@ class MatchSet:
     diagnostics: tuple[Diagnostic, ...] = ()
 
     def require_one(self) -> TableMatch:
-        """Return the sole match or raise structured not-found or ambiguity diagnostics."""
+        """Return the sole match from a complete scan or raise structured diagnostics."""
 
+        incomplete = tuple(
+            diagnostic
+            for diagnostic in self.diagnostics
+            if diagnostic.code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
+        )
+        if incomplete:
+            raise ExcelDataReaderError(incomplete)
         if len(self.matches) == 1:
             return self.matches[0]
         if not self.matches:

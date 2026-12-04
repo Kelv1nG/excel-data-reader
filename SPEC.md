@@ -84,8 +84,9 @@ one text marker for each complete header candidate. The marker must be a string 
 nonempty after normalization. Discovery compares the entire cell text with the marker using the
 same NFKC, separator, whitespace, and case normalization as headers and text anchors. Numeric,
 date, boolean, and error cells are excluded. OOXML formula cells are excluded even when their
-cached result is text. In legacy `.xls` workbooks, the adapter exposes a text formula result as
-text without formula provenance, so that stored result can match a marker.
+cached result is text. In legacy `.xls` workbooks, BIFF text cells remain eligible even when
+their text resembles a formula or error. The adapter exposes a text formula result as text
+without formula provenance, so that stored result can also match a marker.
 
 Marker scanning starts on the first row after the header and continues through the candidate's
 allowed bottom scan row. The query's sheet and `within` range constrain the scan. Without
@@ -321,9 +322,10 @@ are outside this delivery.
 ## Results and ambiguity
 
 Discovery returns zero or more immutable `TableMatch` objects. `MatchSet.require_one()` raises a
-structured diagnostic error when no match or more than one match exists. Extraction returns
-ordered columns and source-addressed cells. Mapping records are available only when normalized
-column names are unique.
+structured diagnostic error when a result includes `SCAN_LIMIT_EXCEEDED`, when no match exists,
+or when more than one match exists. An incomplete scan may retain provisional matches for
+inspection. Extraction returns ordered columns and source-addressed cells. Mapping records are
+available only when normalized column names are unique.
 
 ## Formula values
 
@@ -352,7 +354,9 @@ inspection result produced before completion. Host paths are never part of the r
 
 The inventory operation returns workbook-authored structure. The table-finding operation uses the
 same `TableQuery` and explainable discovery semantics as `ExcelReader.explain()`. Row extraction is
-opt-in and bounded by `max_output_rows`; ambiguous results are never extracted implicitly.
+opt-in and bounded by `max_output_rows`. Ambiguous and incomplete results are never extracted
+implicitly. When discovery returns `SCAN_LIMIT_EXCEEDED`, the service returns `error` with the
+discovery report and no extracted tables.
 Discovery JSON includes the `marker` and `marker_columns` fields in the query's body policy.
 Discovery candidates and table matches include nullable `stop_marker` evidence. When present,
 the evidence holds the marker's physical `coordinate` and authored `raw_text`.
