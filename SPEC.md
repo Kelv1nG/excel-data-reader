@@ -78,8 +78,10 @@ boundary detection.
 `BodyPolicy.stop_before(marker, columns=...)` and `BodyPolicy.stop_at(marker, columns=...)` locate
 one text marker for each complete header candidate. The marker must be a string that remains
 nonempty after normalization. Discovery compares the entire cell text with the marker using the
-same NFKC, separator, whitespace, and case normalization as headers and text anchors. Only text
-cells are eligible. Formula, numeric, date, boolean, and error cells are excluded.
+same NFKC, separator, whitespace, and case normalization as headers and text anchors. Numeric,
+date, boolean, and error cells are excluded. OOXML formula cells are excluded even when their
+cached result is text. In legacy `.xls` workbooks, the adapter exposes a text formula result as
+text without formula provenance, so that stored result can match a marker.
 
 Marker scanning starts on the first row after the header and continues through the candidate's
 allowed bottom scan row. The query's sheet and `within` range constrain the scan. Without

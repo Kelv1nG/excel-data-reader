@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Any, cast
@@ -15,6 +17,7 @@ from openpyxl.worksheet.table import Table
 from openpyxl.worksheet.worksheet import Worksheet
 
 from excel_data_reader._multilevel import discover_sheet
+from excel_data_reader._stop_markers import find_stop_markers
 from excel_data_reader.diagnostics import (
     Diagnostic,
     DiagnosticCode,
@@ -57,6 +60,7 @@ from excel_data_reader.model import (
     SheetData,
     SheetInfo,
     SheetScan,
+    StopMarkerEvidence,
     TableData,
     TableMatch,
     TableQuery,
@@ -109,6 +113,7 @@ class _CandidateDraft:
     produced_matches: int
     reasons: list[CandidateReason]
     name: str | None = None
+    stop_marker: StopMarkerEvidence | None = None
 
 
 @dataclass
@@ -1265,6 +1270,10 @@ class ExcelReader:
         fields = self._compile_table_query(query)
         within = self._coerce_query_rectangle(query.within, sheet=query.sheet)
         near = self._coerce_query_coordinate(query.near, sheet=query.sheet)
+        marker = query.body.marker
+        explicit_marker_columns = self._compile_marker_columns(
+            query.body, within=within, sheet=query.sheet, code=DiagnosticCode.INVALID_HEADER_QUERY
+        )
         if (
             query.body.mode is BodyPolicyMode.EXPLICIT
             and within is not None
@@ -1340,6 +1349,7 @@ class ExcelReader:
                     matches.append(match)
                     structural_signatures.add(self._header_signature(match))
 
+        marker_candidates = 0
         for worksheet in worksheets:
             self._checkpoint()
             scan_bounds = self._query_scan_bounds(worksheet, within)
@@ -1362,6 +1372,12 @@ class ExcelReader:
                         )
                     )
                 continue
+            marker_columns: Sequence[int] = range(scan_bounds.left, scan_bounds.right + 1)
+            if explicit_marker_columns is not None:
+                marker_columns = tuple(
+                    column for column in explicit_marker_columns if column in marker_columns
+                )
+            marker_hits: tuple[StopMarkerEvidence, ...] | None = None
             stop_sheet = False
             last_scanned_row = scan_bounds.top - 1
             for row in worksheet.iter_rows(
@@ -1424,6 +1440,8 @@ class ExcelReader:
                 rejected_explicit_bottom = False
                 shadowed_by_native = False
                 candidate_bottom = header_row
+                stop_marker: StopMarkerEvidence | None = None
+                marker_rejection: CandidateReason | None = None
                 for selected in product(*(found for _, found in active)):
                     selected_columns = tuple(item[0] for item in selected)
                     if len(set(selected_columns)) != len(selected_columns):
@@ -1433,6 +1451,49 @@ class ExcelReader:
                     ):
                         rejected_non_adjacent = True
                         continue
+                    if marker is not None:
+                        if (worksheet.title, header_row, selected_columns) in structural_signatures:
+                            shadowed_by_native = True
+                            produced_matches += 1
+                            continue
+                        if stop_marker is None:
+                            header_anchor = Coordinate(header_row, min(selected_columns))
+                            if marker_candidates >= self.max_candidates:
+                                diagnostics.append(
+                                    Diagnostic(
+                                        DiagnosticCode.SCAN_LIMIT_EXCEEDED,
+                                        f"candidate limit of {self.max_candidates} was reached",
+                                        sheet=worksheet.title,
+                                        address=header_anchor.a1,
+                                    )
+                                )
+                                marker_rejection = CandidateReason.CANDIDATE_LIMIT
+                                stop_sheet = True
+                                break
+                            marker_candidates += 1
+                            if marker_hits is None:
+                                marker_hits = find_stop_markers(
+                                    marker=marker,
+                                    first_row=header_row + 1,
+                                    last_row=scan_bounds.bottom,
+                                    columns=marker_columns,
+                                    text_at=partial(self._stop_marker_text_at, worksheet),
+                                    checkpoint=self._checkpoint,
+                                )
+                            first_hit = bisect_right(
+                                marker_hits, header_row, key=lambda hit: hit.coordinate.row
+                            )
+                            if len(marker_hits) - first_hit != 1:
+                                marker_rejection, diagnostic = self._stop_marker_rejection(
+                                    hits=marker_hits[first_hit:],
+                                    header=header_anchor,
+                                    scan_bounds=scan_bounds,
+                                    columns=marker_columns,
+                                    sheet=worksheet.title,
+                                )
+                                diagnostics.append(diagnostic)
+                                break
+                            stop_marker = marker_hits[first_hit]
                     columns = tuple(
                         ColumnInfo(
                             name=self._column_name(raw, index),
@@ -1458,6 +1519,7 @@ class ExcelReader:
                         selected_columns,
                         policy=query.body,
                         max_row=scan_bounds.bottom,
+                        stop_marker=stop_marker,
                     )
                     candidate_bottom = max(candidate_bottom, bottom)
                     produced_matches += 1
@@ -1476,6 +1538,7 @@ class ExcelReader:
                         confidence=Confidence.HIGH,
                         header_row=header_row,
                         diagnostics=match_diagnostics,
+                        stop_marker=stop_marker,
                     )
                     if self._header_signature(match) in structural_signatures:
                         shadowed_by_native = True
@@ -1493,7 +1556,9 @@ class ExcelReader:
                         break
 
                 reasons: list[CandidateReason] = []
-                if produced_matches == 0:
+                if marker_rejection is not None:
+                    reasons.append(marker_rejection)
+                elif produced_matches == 0:
                     if rejected_non_adjacent:
                         reasons.append(CandidateReason.NON_ADJACENT_COLUMNS)
                     if rejected_explicit_bottom:
@@ -1524,6 +1589,7 @@ class ExcelReader:
                         evidence=evidence,
                         produced_matches=produced_matches,
                         reasons=reasons,
+                        stop_marker=stop_marker,
                     ),
                 )
                 if stop_sheet:
@@ -1571,7 +1637,9 @@ class ExcelReader:
             diagnostics.append(
                 Diagnostic(
                     DiagnosticCode.TABLE_NOT_FOUND,
-                    "no table contained all requested headers",
+                    "no table satisfied the query"
+                    if marker is not None
+                    else "no table contained all requested headers",
                     sheet=query.sheet,
                 )
             )
@@ -2104,6 +2172,7 @@ class ExcelReader:
                     reasons=tuple(dict.fromkeys(reasons)),
                     name=draft.name,
                     distance_from_near=distance,
+                    stop_marker=draft.stop_marker,
                 )
             )
         return DiscoveryReport(query, result, tuple(trace.scans), tuple(candidates))
@@ -2116,6 +2185,7 @@ class ExcelReader:
         *,
         policy: BodyPolicy,
         max_row: int,
+        stop_marker: StopMarkerEvidence | None = None,
     ) -> int:
         """Infer the final data row using the query's body-boundary policy.
 
@@ -2125,12 +2195,24 @@ class ExcelReader:
             columns: One-based selected physical column indexes.
             policy: Body-boundary policy applied to the selected columns.
             max_row: Inclusive lower scan boundary imposed by worksheet or query.
+            stop_marker: Resolved marker used by an inclusive or exclusive stop policy.
         """
 
         if policy.mode is BodyPolicyMode.EXPLICIT:
             if policy.bottom_row is None:
                 raise AssertionError("validated explicit policy has no bottom row")
             return policy.bottom_row
+
+        if stop_marker is not None:
+            if policy.mode is BodyPolicyMode.STOP_AT:
+                return stop_marker.coordinate.row
+            for row in range(stop_marker.coordinate.row - 1, header_row, -1):
+                self._checkpoint()
+                if any(
+                    self._read_cell(worksheet, row, column).value is not None for column in columns
+                ):
+                    return row
+            return header_row
 
         last_nonblank = header_row
         blank_run = 0
@@ -2146,6 +2228,91 @@ class ExcelReader:
             if blank_run >= policy.blank_rows:
                 break
         return last_nonblank
+
+    @staticmethod
+    def _compile_marker_columns(
+        policy: BodyPolicy,
+        *,
+        within: Rectangle | None,
+        sheet: str | None,
+        code: DiagnosticCode,
+    ) -> tuple[int, ...] | None:
+        """Resolve marker column letters and reject conflicts with the query rectangle.
+
+        Args:
+            policy: Body policy holding optional physical marker columns.
+            within: Optional inclusive query rectangle.
+            sheet: Worksheet name when the query is confined to one sheet.
+            code: Invalid-query diagnostic code for the calling query type.
+        """
+
+        if policy.marker_columns is None:
+            return None
+        columns = tuple(column_index_from_string(letter) for letter in policy.marker_columns)
+        if within is not None and any(
+            not within.left <= column <= within.right for column in columns
+        ):
+            raise ExcelDataReaderError(
+                Diagnostic(
+                    code,
+                    "marker columns must lie inside the query's within range",
+                    sheet=sheet,
+                    address=within.a1,
+                )
+            )
+        return columns
+
+    def _stop_marker_text_at(self, worksheet: Worksheet, row: int, column: int) -> str | None:
+        """Read eligible marker text from the primary worksheet cell.
+
+        Args:
+            worksheet: Worksheet containing the original cell or BIFF stored result.
+            row: One-based row index.
+            column: One-based column index.
+        """
+
+        cell = self._read_cell(worksheet, row, column)
+        if cell.data_type in {"e", "f"} or not isinstance(cell.value, str):
+            return None
+        return cell.value
+
+    @staticmethod
+    def _stop_marker_rejection(
+        *,
+        hits: tuple[StopMarkerEvidence, ...],
+        header: Coordinate,
+        scan_bounds: Rectangle,
+        columns: Sequence[int],
+        sheet: str,
+    ) -> tuple[CandidateReason, Diagnostic]:
+        """Explain why a complete header has no unique marker boundary.
+
+        Args:
+            hits: All marker cells below the candidate's header, in physical order.
+            header: Candidate's header anchor.
+            scan_bounds: Inclusive rectangle containing the header and body scan.
+            columns: Physical column indexes searched for marker text.
+            sheet: Worksheet containing the rejected candidate.
+        """
+
+        if hits:
+            addresses = ", ".join(hit.coordinate.a1 for hit in hits)
+            return CandidateReason.AMBIGUOUS_STOP_MARKER, Diagnostic(
+                DiagnosticCode.AMBIGUOUS_STOP_MARKER,
+                f"multiple stop marker cells matched at {addresses}",
+                sheet=sheet,
+                address=hits[0].coordinate.a1,
+            )
+        if columns and header.row < scan_bounds.bottom:
+            area = Rectangle(header.row + 1, min(columns), scan_bounds.bottom, max(columns)).a1
+        else:
+            area = f"an empty range below {header.a1} within {scan_bounds.a1}"
+        return CandidateReason.MISSING_STOP_MARKER, Diagnostic(
+            DiagnosticCode.STOP_MARKER_NOT_FOUND,
+            f"no stop marker matched in {area}",
+            sheet=sheet,
+            address=header.a1,
+        )
 
     def _compile_table_query(self, query: TableQuery) -> tuple[_HeaderField, ...]:
         """Normalize fields and aliases while rejecting ambiguous query definitions.

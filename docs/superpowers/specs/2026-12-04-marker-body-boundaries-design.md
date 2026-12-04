@@ -37,8 +37,9 @@ BodyPolicy.stop_at("end_of_table_1", columns=("A", "D"))
 `marker` is a nonempty text label. Matching uses the same full-string normalization as
 headers and text anchors: NFKC, separator and whitespace normalization, and case
 folding. It does not use substring, wildcard, regular-expression, or fuzzy matching.
-Only text-valued cells are eligible. Formula, numeric, date, and boolean cells do not
-become text markers through string conversion.
+Only text-valued cells are eligible. OOXML formula cells and numeric, date, boolean, and error
+cells are ineligible. The BIFF adapter exposes stored `.xls` formula results without their
+formula provenance, so a stored text result can match just like authored text.
 
 `columns=None` (the default) searches every physical column in the query's scan
 rectangle. A supplied, nonempty sequence names physical Excel columns such as `A` or
@@ -114,8 +115,8 @@ serialized in the existing response shape, with a minor schema-version bump for 
 additive fields. Update the acceptance-manifest policy parser for both new modes.
 
 Document the behavior in `SPEC.md` before implementing it, then update `README.md`
-and a runnable example. Keep OOXML and BIFF behavior identical through their existing
-adapters. All scans obey the existing cell and candidate limits; service timeouts remain
+and a runnable example. Keep OOXML and BIFF behavior identical for authored text through their
+existing adapters. All scans obey the existing cell and candidate limits; service timeouts remain
 cooperative.
 
 ## Verification plan

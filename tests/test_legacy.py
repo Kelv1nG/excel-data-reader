@@ -3,13 +3,18 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+import xlwt
+
 from excel_data_reader import (
     ANALYSIS_SCHEMA_VERSION,
     AnalysisRequest,
     AnalysisStatus,
+    BodyPolicy,
+    Coordinate,
     DiagnosticCode,
     ExcelReader,
     Severity,
+    StopMarkerEvidence,
     TableQuery,
     WorkbookFormat,
     analyze_workbook,
@@ -72,6 +77,41 @@ def test_xls_reader_supports_anchor_relative_values() -> None:
     assert match.anchor_cell.address == "A4"
     assert match.value_cell.address == "G5"
     assert match.value == 1250.0
+
+
+def test_xls_reader_resolves_marker_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-markers.xls"
+    workbook = xlwt.Workbook()
+    sheet = workbook.add_sheet("Legacy Markers")
+    sheet.write(0, 0, "ID")
+    sheet.write(0, 2, "Amount")
+    sheet.write(1, 0, "L-001")
+    sheet.write(1, 2, 18.5)
+    sheet.write(3, 0, "L-002")
+    sheet.write(3, 2, 44.0)
+    sheet.write(5, 3, "\uff25\uff2e\uff24_table")
+    workbook.save(str(path))
+
+    with ExcelReader.open(path) as reader:
+        before = reader.query_tables(
+            TableQuery(("amount", "id"), body=BodyPolicy.stop_before("end-table"))
+        ).require_one()
+        at = reader.query_tables(
+            TableQuery(("amount", "id"), body=BodyPolicy.stop_at("end-table", columns=("D",)))
+        ).require_one()
+        before_data = reader.extract(before)
+        at_data = reader.extract(at)
+
+    assert before.range == "A1:C4"
+    assert before_data.values == ((18.5, "L-001"), (None, None), (44.0, "L-002"))
+    assert before_data.rows[-1].cells[0].address == "C4"
+    assert at.range == "A1:C6"
+    assert at_data.values[-2:] == ((None, None), (None, None))
+    assert (
+        before.stop_marker
+        == at.stop_marker
+        == StopMarkerEvidence(Coordinate(6, 4), "\uff25\uff2e\uff24_table")
+    )
 
 
 def test_xls_path_analysis_uses_the_versioned_service_contract() -> None:

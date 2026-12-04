@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import pytest
 from openpyxl import Workbook
@@ -9,10 +12,12 @@ from openpyxl.worksheet.table import Table
 from excel_data_reader import (
     BodyPolicy,
     CandidateReason,
+    Coordinate,
     DiagnosticCode,
     ExcelDataReaderError,
     ExcelReader,
     MatchSource,
+    StopMarkerEvidence,
     TableQuery,
 )
 
@@ -401,3 +406,233 @@ def test_explain_reports_partial_headers_and_scan_limit(messy_workbook_path: Pat
     )
     assert limited.scans[0].completed is False
     assert limited.scans[0].diagnostics[0].code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
+
+
+@pytest.fixture
+def marker_workbook_path(tmp_path: Path) -> Path:
+    path = tmp_path / "marker-boundaries.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Markers"
+    sheet["B2"] = "ID"
+    sheet["D2"] = "Amount"
+    sheet["B3"] = "X-1"
+    sheet["D3"] = 4
+    sheet["B5"] = "X-2"
+    sheet["D5"] = 7.5
+    sheet["G7"] = "\uff25\uff2e\uff24_of\u00a0table"
+    sheet["H8"] = "begin END of table"
+    sheet["D9"] = 900
+    book.save(path)
+    book.close()
+    return path
+
+
+def test_stop_before_trims_separator_and_preserves_internal_blank(
+    marker_workbook_path: Path,
+) -> None:
+    query = TableQuery(
+        ("amount", "id"), sheet="Markers", body=BodyPolicy.stop_before("end-of-table")
+    )
+
+    with ExcelReader.open(marker_workbook_path) as reader:
+        report = reader.explain(query)
+        match = report.result.require_one()
+        table = reader.extract(match)
+
+    assert match.range == "B2:D5"
+    assert match.data_end_row == 5
+    assert table.values == ((4, "X-1"), (None, None), (7.5, "X-2"))
+    assert table.rows[2].cells[0].address == "D5"
+    assert match.stop_marker == StopMarkerEvidence(
+        Coordinate(7, 7), "\uff25\uff2e\uff24_of\u00a0table"
+    )
+    assert report.candidates[0].stop_marker == match.stop_marker
+    assert report.candidates[0].selected
+
+
+def test_stop_at_external_column_preserves_projection(marker_workbook_path: Path) -> None:
+    query = TableQuery(("id", "amount"), sheet="Markers", body=BodyPolicy.stop_at("end of table"))
+
+    with ExcelReader.open(marker_workbook_path) as reader:
+        match = reader.query_tables(query).require_one()
+        table = reader.extract(match)
+
+    assert match.range == "B2:D7"
+    assert [row.source_row for row in table.rows] == [3, 4, 5, 6, 7]
+    assert table.records()[-1] == {"ID": None, "Amount": None}
+    assert [cell.address for cell in table.rows[-1].cells] == ["B7", "D7"]
+
+
+def test_marker_column_filter_ignores_other_matching_columns(tmp_path: Path) -> None:
+    path = tmp_path / "column-filter.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount"])
+    sheet.append(["X-1", 4, "END"])
+    sheet.append(["X-2", 5])
+    sheet.append([None, None, None, "END"])
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_at("end", columns=("d",)))
+
+    with ExcelReader.open(path) as reader:
+        match = reader.query_tables(query).require_one()
+
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(4, 4), "END")
+
+
+def test_stop_before_supports_an_empty_body(marker_workbook_path: Path) -> None:
+    query = TableQuery(("id", "amount"), sheet="Markers", body=BodyPolicy.stop_before("X-1"))
+
+    with ExcelReader.open(marker_workbook_path) as reader:
+        match = reader.query_tables(query).require_one()
+        table = reader.extract(match)
+
+    assert match.range == "B2:D2"
+    assert match.data_end_row == 2
+    assert table.rows == ()
+
+
+def test_marker_below_within_is_reported_missing(marker_workbook_path: Path) -> None:
+    query = TableQuery(
+        ("id", "amount"),
+        sheet="Markers",
+        within="B2:G6",
+        body=BodyPolicy.stop_at("end of table"),
+    )
+
+    with ExcelReader.open(marker_workbook_path) as reader:
+        report = reader.explain(query)
+
+    assert report.result.matches == ()
+    assert report.candidates[0].reasons == (CandidateReason.MISSING_STOP_MARKER,)
+    diagnostic = report.result.diagnostics[0]
+    assert diagnostic.code is DiagnosticCode.STOP_MARKER_NOT_FOUND
+    assert diagnostic.sheet == "Markers"
+    assert diagnostic.address == "B2"
+    assert "B3:G6" in diagnostic.message
+
+
+def test_duplicate_markers_report_every_matching_coordinate(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate-markers.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount"])
+    sheet.append(["X-1", 4, "END", "End"])
+    sheet.append([None, None, None, "end"])
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_before("end", columns=("D", "C")))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    assert report.result.matches == ()
+    assert report.candidates[0].reasons == (CandidateReason.AMBIGUOUS_STOP_MARKER,)
+    diagnostic = report.result.diagnostics[0]
+    assert diagnostic.code is DiagnosticCode.AMBIGUOUS_STOP_MARKER
+    assert diagnostic.sheet == "Sheet"
+    assert diagnostic.address == "C2"
+    assert all(address in diagnostic.message for address in ("C2", "D2", "D3"))
+
+
+def test_marker_rejections_respect_candidate_limit(messy_workbook_path: Path) -> None:
+    query = TableQuery(("id", "amount"), sheet="Repeated", body=BodyPolicy.stop_at("missing"))
+
+    with ExcelReader.open(messy_workbook_path, max_candidates=1) as reader:
+        report = reader.explain(query)
+
+    assert report.result.matches == ()
+    assert [diagnostic.code for diagnostic in report.result.diagnostics[:2]] == [
+        DiagnosticCode.STOP_MARKER_NOT_FOUND,
+        DiagnosticCode.SCAN_LIMIT_EXCEEDED,
+    ]
+    assert report.scans[0].completed is False
+
+
+def test_marker_in_header_is_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "marker-in-header.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["END", "Amount"])
+    sheet.append(["X-1", 4])
+    sheet.append([None, None, "END"])
+    book.save(path)
+    book.close()
+    query = TableQuery(("end", "amount"), body=BodyPolicy.stop_at("end"))
+
+    with ExcelReader.open(path) as reader:
+        match = reader.query_tables(query).require_one()
+
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(3, 3), "END")
+
+
+def test_formula_result_does_not_stop_table(tmp_path: Path) -> None:
+    path = tmp_path / "formula-marker.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount"])
+    sheet.append(["X-1", 4, '="END"'])
+    sheet.append(["X-2", 6, "END"])
+    workbook_bytes = BytesIO()
+    book.save(workbook_bytes)
+    book.close()
+    worksheet_xml = "xl/worksheets/sheet1.xml"
+    ns = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with ZipFile(workbook_bytes) as source, ZipFile(path, "w") as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == worksheet_xml:
+                root = ElementTree.fromstring(data)
+                formula_cell = root.find(".//x:c[@r='C2']", ns)
+                assert formula_cell is not None
+                formula_cell.set("t", "str")
+                cached_value = formula_cell.find("x:v", ns)
+                assert cached_value is not None
+                cached_value.text = "END"
+                data = ElementTree.tostring(root)
+            target.writestr(name, data)
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_at("end"))
+
+    with ExcelReader.open(path, value_mode="cached") as reader:
+        assert reader.read_range("Sheet", "C2:C2", header=None).values == (("END",),)
+        match = reader.query_tables(query).require_one()
+
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(3, 3), "END")
+
+
+def test_marker_column_outside_within_is_invalid(marker_workbook_path: Path) -> None:
+    query = TableQuery(
+        ("id", "amount"),
+        sheet="Markers",
+        within="B2:F8",
+        body=BodyPolicy.stop_at("end of table", columns=("G",)),
+    )
+
+    with (
+        ExcelReader.open(marker_workbook_path) as reader,
+        pytest.raises(ExcelDataReaderError) as caught,
+    ):
+        reader.query_tables(query)
+
+    diagnostic = caught.value.diagnostics[0]
+    assert diagnostic.code is DiagnosticCode.INVALID_HEADER_QUERY
+    assert diagnostic.sheet == "Markers"
+    assert diagnostic.address == "B2:F8"
+
+
+def test_native_table_bypasses_marker_lookup(messy_workbook_path: Path) -> None:
+    query = TableQuery(
+        ("id", "amount"), sheet="Native", body=BodyPolicy.stop_before("missing marker")
+    )
+
+    with ExcelReader.open(messy_workbook_path) as reader:
+        report = reader.explain(query)
+
+    match = report.result.require_one()
+    assert match.source is MatchSource.NATIVE_TABLE
+    assert match.data_end_row == 3
+    assert match.stop_marker is None
+    assert report.result.diagnostics == ()
+    assert report.candidates[-1].reasons == (CandidateReason.SHADOWED_BY_NATIVE_TABLE,)
