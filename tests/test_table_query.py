@@ -10,6 +10,7 @@ from openpyxl import Workbook
 from openpyxl.worksheet.table import Table
 
 from excel_data_reader import (
+    AnalysisControl,
     BodyPolicy,
     CandidateReason,
     Coordinate,
@@ -537,8 +538,17 @@ def test_duplicate_markers_report_every_matching_coordinate(tmp_path: Path) -> N
     assert all(address in diagnostic.message for address in ("C2", "D2", "D3"))
 
 
-def test_marker_rejections_respect_candidate_limit(messy_workbook_path: Path) -> None:
-    query = TableQuery(("id", "amount"), sheet="Repeated", body=BodyPolicy.stop_at("missing"))
+@pytest.mark.parametrize(("columns", "expected_cells"), [(None, 65), (("A", "E"), 62)])
+def test_marker_rejections_respect_candidate_limit(
+    messy_workbook_path: Path,
+    columns: tuple[str, ...] | None,
+    expected_cells: int,
+) -> None:
+    query = TableQuery(
+        ("id", "amount"),
+        sheet="Repeated",
+        body=BodyPolicy.stop_at("missing", columns=columns),
+    )
 
     with ExcelReader.open(messy_workbook_path, max_candidates=1) as reader:
         report = reader.explain(query)
@@ -548,7 +558,67 @@ def test_marker_rejections_respect_candidate_limit(messy_workbook_path: Path) ->
         DiagnosticCode.STOP_MARKER_NOT_FOUND,
         DiagnosticCode.SCAN_LIMIT_EXCEEDED,
     ]
-    assert report.scans[0].completed is False
+    scan = report.scans[0]
+    assert scan.completed is False
+    assert scan.bounds is not None
+    assert scan.bounds.a1 == "A1:E13"
+    assert scan.cells_considered == expected_cells
+
+
+def test_headers_with_the_same_ambiguous_markers_share_a_diagnostic(tmp_path: Path) -> None:
+    path = tmp_path / "shared-ambiguous-markers.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount"])
+    sheet.append(["ID", "Amount"])
+    sheet.append([None, None, "end"])
+    sheet.append(["ID", "Amount"])
+    sheet.append([None, None, None, "end"])
+    sheet.append([None, None, "end"])
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_at("end"))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    assert report.result.matches == ()
+    assert [candidate.reasons for candidate in report.candidates] == [
+        (CandidateReason.AMBIGUOUS_STOP_MARKER,),
+        (CandidateReason.AMBIGUOUS_STOP_MARKER,),
+        (CandidateReason.AMBIGUOUS_STOP_MARKER,),
+    ]
+    first, second, third = report.result.diagnostics[:3]
+    assert first is second
+    assert all(address in first.message for address in ("C3", "D5", "C6"))
+    assert "C3" not in third.message
+    assert all(address in third.message for address in ("D5", "C6"))
+
+
+def test_wide_ambiguous_marker_diagnostic_can_be_cancelled(tmp_path: Path) -> None:
+    path = tmp_path / "wide-marker-row.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount"])
+    sheet.append(["end"] * 1_024)
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_at("end"))
+    checkpoints = 0
+
+    def cancel_during_discovery() -> bool:
+        nonlocal checkpoints
+        checkpoints += 1
+        # Opening is excluded and row traversal alone checks fewer than seven times.
+        return checkpoints >= 7
+
+    budget = AnalysisControl(is_cancelled=cancel_during_discovery).start()
+    with ExcelReader.open(path, checkpoint=budget.checkpoint) as reader:
+        checkpoints = 0
+        with pytest.raises(ExcelDataReaderError) as caught:
+            reader.query_tables(query)
+
+    assert caught.value.diagnostics[0].code is DiagnosticCode.ANALYSIS_CANCELLED
 
 
 def test_marker_in_header_is_ignored(tmp_path: Path) -> None:

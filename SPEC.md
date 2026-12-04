@@ -53,7 +53,7 @@ A1 cell to each match rectangle. Equal-distance matches remain ambiguous.
 `ExcelReader.explain(query)` executes the same discovery path as `query_tables(query)` and returns
 a `DiscoveryReport`. The report includes:
 
-- the exact worksheet rectangles considered and their cell counts;
+- the worksheet bounds and cell counts for header and marker searches;
 - whether each scan completed or was stopped by a resource limit;
 - native-table and interesting header-row candidates;
 - required and optional header evidence with physical coordinates and raw labels;
@@ -64,6 +64,10 @@ a `DiscoveryReport`. The report includes:
 An interesting header row contains at least one primary header or alias from the query. Candidate
 reporting is bounded by `max_candidates`; discovery itself retains its existing match limit and
 scan-cell limit. An incomplete report is marked on its corresponding `SheetScan`.
+When marker search extends beyond a truncated header scan, `SheetScan.bounds` encloses all cells
+inspected by both searches. `SheetScan.cells_considered` counts the distinct coordinates
+inspected, including only the searched columns on marker-only rows even when those columns are
+noncontiguous.
 
 ## Header-discovered body bounds
 

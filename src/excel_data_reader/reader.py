@@ -80,6 +80,7 @@ _OOXML_MAX_ROW = 1_048_576
 _OOXML_MAX_COLUMN = 16_384
 _XLS_MAX_ROW = 65_536
 _XLS_MAX_COLUMN = 256
+_MARKER_ADDRESS_CHECKPOINT_INTERVAL = 256
 
 
 @dataclass(frozen=True)
@@ -1378,6 +1379,7 @@ class ExcelReader:
                     column for column in explicit_marker_columns if column in marker_columns
                 )
             marker_hits: tuple[StopMarkerEvidence, ...] | None = None
+            ambiguous_marker_rejections: dict[int, tuple[CandidateReason, Diagnostic]] = {}
             stop_sheet = False
             last_scanned_row = scan_bounds.top - 1
             for row in worksheet.iter_rows(
@@ -1484,13 +1486,18 @@ class ExcelReader:
                                 marker_hits, header_row, key=lambda hit: hit.coordinate.row
                             )
                             if len(marker_hits) - first_hit != 1:
-                                marker_rejection, diagnostic = self._stop_marker_rejection(
-                                    hits=marker_hits[first_hit:],
-                                    header=header_anchor,
-                                    scan_bounds=scan_bounds,
-                                    columns=marker_columns,
-                                    sheet=worksheet.title,
-                                )
+                                rejection = ambiguous_marker_rejections.get(first_hit)
+                                if rejection is None:
+                                    rejection = self._stop_marker_rejection(
+                                        hits=marker_hits[first_hit:],
+                                        header=header_anchor,
+                                        scan_bounds=scan_bounds,
+                                        columns=marker_columns,
+                                        sheet=worksheet.title,
+                                    )
+                                    if first_hit < len(marker_hits):
+                                        ambiguous_marker_rejections[first_hit] = rejection
+                                marker_rejection, diagnostic = rejection
                                 diagnostics.append(diagnostic)
                                 break
                             stop_marker = marker_hits[first_hit]
@@ -1597,9 +1604,17 @@ class ExcelReader:
 
             if trace is not None:
                 completed = not stop_sheet and worksheet.title not in trace.truncated_sheets
+                header_cells_considered = (
+                    last_scanned_row - scan_bounds.top + 1
+                ) * scan_bounds.width
+                marker_cells_beyond_headers = (
+                    (scan_bounds.bottom - last_scanned_row) * len(marker_columns)
+                    if marker_hits is not None
+                    else 0
+                )
                 scanned_bounds = (
                     scan_bounds
-                    if last_scanned_row >= scan_bounds.bottom
+                    if marker_cells_beyond_headers or last_scanned_row >= scan_bounds.bottom
                     else Rectangle(
                         scan_bounds.top,
                         scan_bounds.left,
@@ -1621,7 +1636,7 @@ class ExcelReader:
                     SheetScan(
                         worksheet.title,
                         scanned_bounds,
-                        scanned_bounds.area,
+                        header_cells_considered + marker_cells_beyond_headers,
                         completed,
                         scan_diagnostics,
                     )
@@ -2276,8 +2291,8 @@ class ExcelReader:
             return None
         return cell.value
 
-    @staticmethod
     def _stop_marker_rejection(
+        self,
         *,
         hits: tuple[StopMarkerEvidence, ...],
         header: Coordinate,
@@ -2296,10 +2311,15 @@ class ExcelReader:
         """
 
         if hits:
-            addresses = ", ".join(hit.coordinate.a1 for hit in hits)
+            addresses: list[str] = []
+            for index, hit in enumerate(hits):
+                if index % _MARKER_ADDRESS_CHECKPOINT_INTERVAL == 0:
+                    self._checkpoint()
+                addresses.append(hit.coordinate.a1)
+            locations = ", ".join(addresses)
             return CandidateReason.AMBIGUOUS_STOP_MARKER, Diagnostic(
                 DiagnosticCode.AMBIGUOUS_STOP_MARKER,
-                f"multiple stop marker cells matched at {addresses}",
+                f"multiple stop marker cells matched at {locations}",
                 sheet=sheet,
                 address=hits[0].coordinate.a1,
             )
