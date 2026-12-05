@@ -188,6 +188,26 @@ def test_multilevel_marker_columns_must_lie_within_scope(tmp_path):
     assert (diagnostic.sheet, diagnostic.address) == ("Report", "A1:C4")
 
 
+def test_multilevel_rejects_header_scoped_marker(tmp_path):
+    query = MultiLevelTableQuery(
+        ("Sales Report",),
+        3,
+        sheet="Report",
+        within="A1:C4",
+        body=BodyPolicy.stop_at("end", header="Sales Report"),
+    )
+
+    with (
+        ExcelReader.open(workbook_path(tmp_path)) as reader,
+        pytest.raises(ExcelDataReaderError) as captured,
+    ):
+        reader.find_multilevel_tables(query)
+
+    diagnostic = captured.value.diagnostics[0]
+    assert diagnostic.code is DiagnosticCode.INVALID_MULTILEVEL_QUERY
+    assert (diagnostic.sheet, diagnostic.address) == ("Report", "A1:C4")
+
+
 def test_typed_values_and_merge_placeholders(tmp_path):
     path = tmp_path / "typed.xlsx"
     book = Workbook()

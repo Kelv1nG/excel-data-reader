@@ -706,3 +706,217 @@ def test_native_table_bypasses_marker_lookup(messy_workbook_path: Path) -> None:
     assert match.stop_marker is None
     assert report.result.diagnostics == ()
     assert report.candidates[-1].reasons == (CandidateReason.SHADOWED_BY_NATIVE_TABLE,)
+
+
+@pytest.mark.parametrize(
+    ("stop_policy", "expected_ranges", "expected_values"),
+    [
+        (BodyPolicy.stop_before, ("B2:D5", "C2:F5"), ((4, "X-1"), (None, None), (7, "X-2"))),
+        (
+            BodyPolicy.stop_at,
+            ("B2:D7", "C2:F7"),
+            ((4, "X-1"), (None, None), (7, "X-2"), (None, None), (None, "End of table")),
+        ),
+    ],
+)
+def test_header_marker_follows_required_field_across_sheets(
+    tmp_path: Path, stop_policy, expected_ranges, expected_values
+) -> None:
+    path = tmp_path / "moving-marker.xlsx"
+    book = Workbook()
+    book.active.title = "Compact"
+    book.create_sheet("Wide")
+    for sheet, marker_column, value_column, header in (
+        (book["Compact"], 2, 4, "Order ID"),
+        (book["Wide"], 6, 3, "Client No"),
+    ):
+        sheet.cell(2, marker_column, header)
+        sheet.cell(2, value_column, "Amount")
+        sheet.cell(3, marker_column, "X-1")
+        sheet.cell(3, value_column, 4)
+        sheet.cell(3, 8, "End of table")
+        sheet.cell(5, marker_column, "X-2")
+        sheet.cell(5, value_column, 7)
+        sheet.cell(7, marker_column, "End of table")
+        sheet.cell(8, value_column, 99)
+    book.save(path)
+    book.close()
+    query = TableQuery(
+        ("amount", "order id"),
+        aliases={"order id": ("client no",)},
+        body=stop_policy("end-of-table", header=" CLIENT_NO "),
+    )
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+        tables = tuple(reader.extract(match) for match in report.result.matches)
+
+    assert tuple(match.range for match in report.result.matches) == expected_ranges
+    assert tuple(table.values for table in tables) == (expected_values,) * 2
+    expected_markers = (
+        StopMarkerEvidence(Coordinate(7, 2), "End of table"),
+        StopMarkerEvidence(Coordinate(7, 6), "End of table"),
+    )
+    assert tuple(match.stop_marker for match in report.result.matches) == expected_markers
+    assert tuple(candidate.stop_marker for candidate in report.candidates) == expected_markers
+
+
+@pytest.mark.parametrize("first_value", [None, "END"])
+def test_duplicate_marker_headers_resolve_each_projection(
+    tmp_path: Path, first_value: str | None
+) -> None:
+    path = tmp_path / "duplicate-marker-headers.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", None, "Amount", None, "ID"])
+    sheet.append(["X-1", None, 4, None, "X-2"])
+    sheet["A3"] = first_value
+    sheet["E4"] = "end"
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_at("end", header="ID"))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    candidate = report.candidates[0]
+    later_marker = StopMarkerEvidence(Coordinate(4, 5), "end")
+    if first_value is None:
+        match = report.result.require_one()
+        assert [column.source_column for column in match.columns] == [5, 3]
+        assert candidate.produced_matches == 1
+        assert match.stop_marker == candidate.stop_marker == later_marker
+        assert candidate.reasons == (CandidateReason.MISSING_STOP_MARKER,)
+        diagnostic = report.result.diagnostics[1]
+        assert diagnostic.code is DiagnosticCode.STOP_MARKER_NOT_FOUND
+        assert "A2:A4" in diagnostic.message
+    else:
+        assert [match.stop_marker for match in report.result.matches] == [
+            StopMarkerEvidence(Coordinate(3, 1), "END"),
+            later_marker,
+        ]
+        assert candidate.produced_matches == 2
+        assert candidate.stop_marker is None
+        with pytest.raises(ExcelDataReaderError) as caught:
+            report.result.require_one()
+        assert caught.value.diagnostics[0].code is DiagnosticCode.AMBIGUOUS_TABLE
+
+
+def test_projections_sharing_header_marker_retain_candidate_evidence(tmp_path: Path) -> None:
+    path = tmp_path / "shared-header-marker.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Amount", "ID", "Amount"])
+    sheet.append(["END", "X-1", 4])
+    sheet.append([None, "END", None])
+    book.save(path)
+    book.close()
+    query = TableQuery(("amount", "id"), body=BodyPolicy.stop_at("end", header="id"))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    marker = StopMarkerEvidence(Coordinate(3, 2), "END")
+    assert [match.stop_marker for match in report.result.matches] == [marker, marker]
+    assert report.candidates[0].stop_marker == marker
+
+
+def test_ambiguous_header_markers_report_separate_column_addresses(tmp_path: Path) -> None:
+    path = tmp_path / "ambiguous-header-markers.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount", "ID"])
+    sheet.append(["end", 4, "end"])
+    sheet["C3"] = "end"
+    sheet["A4"] = "end"
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_at("end", header="id"))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    assert report.result.matches == ()
+    assert report.candidates[0].reasons == (CandidateReason.AMBIGUOUS_STOP_MARKER,)
+    first, second = [
+        diagnostic
+        for diagnostic in report.result.diagnostics
+        if diagnostic.code is DiagnosticCode.AMBIGUOUS_STOP_MARKER
+    ]
+    assert first.address == "A2"
+    assert "A4" in first.message
+    assert second.address == "C2"
+    assert "C3" in second.message
+
+
+def test_header_marker_scan_counts_distinct_columns_on_unscanned_header_rows(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "marker-scan-limit.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", None, "ID", "Amount", "Amount", "ID", None])
+    sheet["C4"] = "end"
+    sheet["F8"] = "end"
+    sheet["G8"] = "last cell"
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), body=BodyPolicy.stop_at("end", header="id"))
+
+    with ExcelReader.open(path, max_candidates=3) as reader:
+        report = reader.explain(query)
+
+    assert [match.stop_marker for match in report.result.matches] == [
+        StopMarkerEvidence(Coordinate(4, 3), "end")
+    ]
+    with pytest.raises(ExcelDataReaderError) as caught:
+        report.result.require_one()
+    assert caught.value.diagnostics[0].code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
+    scan = report.scans[0]
+    assert scan.completed is False
+    assert scan.bounds is not None
+    assert scan.bounds.a1 == "A1:G8"
+    # Seven header cells, then seven rows in columns A and C despite two A projections.
+    assert scan.cells_considered == 21
+
+
+@pytest.mark.parametrize("selector", ["unknown", "notes", "comments"])
+def test_header_marker_rejects_undeclared_or_optional_field_before_native_discovery(
+    messy_workbook_path: Path, selector: str
+) -> None:
+    query = TableQuery(
+        ("id", "amount"),
+        optional_headers=("notes",),
+        aliases={"notes": ("comments",)},
+        sheet="Native",
+        within="A1:C3",
+        body=BodyPolicy.stop_at("end", header=selector),
+    )
+
+    with (
+        ExcelReader.open(messy_workbook_path) as reader,
+        pytest.raises(ExcelDataReaderError) as caught,
+    ):
+        reader.query_tables(query)
+
+    diagnostic = caught.value.diagnostics[0]
+    assert diagnostic.code is DiagnosticCode.INVALID_HEADER_QUERY
+    assert (diagnostic.sheet, diagnostic.address) == ("Native", "A1:C3")
+
+
+def test_native_table_bypasses_header_marker_lookup(messy_workbook_path: Path) -> None:
+    query = TableQuery(
+        ("id", "amount"),
+        sheet="Native",
+        body=BodyPolicy.stop_before("missing marker", header="id"),
+    )
+
+    with ExcelReader.open(messy_workbook_path) as reader:
+        report = reader.explain(query)
+
+    match = report.result.require_one()
+    assert match.source is MatchSource.NATIVE_TABLE
+    assert match.range == "A1:C3"
+    assert match.stop_marker is None
+    assert report.result.diagnostics == ()
+    assert report.candidates[-1].reasons == (CandidateReason.SHADOWED_BY_NATIVE_TABLE,)
