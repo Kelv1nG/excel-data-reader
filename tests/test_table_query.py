@@ -821,6 +821,44 @@ def test_projections_sharing_header_marker_retain_candidate_evidence(tmp_path: P
     assert report.candidates[0].stop_marker == marker
 
 
+@pytest.mark.parametrize("native_farther_table", [False, True])
+def test_explain_reports_proximity_and_sibling_marker_reasons(
+    tmp_path: Path, native_farther_table: bool
+) -> None:
+    path = tmp_path / "near-header-markers.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount", "ID"])
+    sheet["A2"] = "END"
+    sheet["A3"] = "END"
+    sheet["C4"] = "END"
+    sheet["D10"] = "ID"
+    sheet["E10"] = "Amount"
+    sheet["D11"] = "END"
+    if native_farther_table:
+        sheet.add_table(Table(displayName="FartherOrders", ref="B1:C4"))
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), near="D10", body=BodyPolicy.stop_at("end", header="id"))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    match = report.result.require_one()
+    assert match.range == "D10:E11"
+    candidate = next(
+        candidate
+        for candidate in report.candidates
+        if candidate.source is MatchSource.HEADER and candidate.header_row == 1
+    )
+    assert candidate.selected is False
+    assert candidate.produced_matches == 1
+    expected_reasons = (CandidateReason.AMBIGUOUS_STOP_MARKER,)
+    if not native_farther_table:
+        expected_reasons += (CandidateReason.FARTHER_FROM_NEAR,)
+    assert candidate.reasons == expected_reasons
+
+
 def test_ambiguous_header_markers_report_separate_column_addresses(tmp_path: Path) -> None:
     path = tmp_path / "ambiguous-header-markers.xlsx"
     book = Workbook()

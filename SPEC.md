@@ -64,6 +64,8 @@ a `DiscoveryReport`. The report includes:
 An interesting header row contains at least one primary header or alias from the query. Candidate
 reporting is bounded by `max_candidates`; discovery itself retains its existing match limit and
 scan-cell limit. An incomplete report is marked on its corresponding `SheetScan`.
+When `near` filters out all eligible matches from a candidate, its reasons include
+`FARTHER_FROM_NEAR` alongside any sibling projection failures.
 When marker search extends beyond a truncated header scan, `SheetScan.bounds` encloses all cells
 inspected by both searches. `SheetScan.cells_considered` counts the distinct coordinates
 inspected across all projections, including only the searched columns on marker-only rows even

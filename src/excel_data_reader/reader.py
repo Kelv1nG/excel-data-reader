@@ -117,6 +117,7 @@ class _CandidateDraft:
     reasons: list[CandidateReason]
     name: str | None = None
     stop_marker: StopMarkerEvidence | None = None
+    has_match_before_near: bool = False
 
 
 @dataclass
@@ -1363,6 +1364,7 @@ class ExcelReader:
                         produced_matches=len(projected),
                         reasons=reasons,
                         name=native.name,
+                        has_match_before_near=bool(projected),
                     ),
                 )
                 for match in projected:
@@ -1462,6 +1464,7 @@ class ExcelReader:
                 rejected_non_adjacent = False
                 rejected_explicit_bottom = False
                 shadowed_by_native = False
+                has_match_before_near = False
                 candidate_bottom = header_row
                 candidate_markers: set[StopMarkerEvidence] = set()
                 fixed_stop_marker: StopMarkerEvidence | None = None
@@ -1588,6 +1591,7 @@ class ExcelReader:
                         shadowed_by_native = True
                         continue
                     matches.append(match)
+                    has_match_before_near = True
                     if len(matches) >= self.max_candidates:
                         diagnostics.append(
                             Diagnostic(
@@ -1604,16 +1608,7 @@ class ExcelReader:
                         reasons.append(CandidateReason.NON_ADJACENT_COLUMNS)
                     if rejected_explicit_bottom:
                         reasons.append(CandidateReason.EXPLICIT_BOTTOM_BEFORE_HEADER)
-                elif (
-                    not reasons
-                    and shadowed_by_native
-                    and not any(
-                        match.source is MatchSource.HEADER
-                        and match.sheet == worksheet.title
-                        and match.header_row == header_row
-                        for match in matches
-                    )
-                ):
+                elif not reasons and shadowed_by_native and not has_match_before_near:
                     reasons.append(CandidateReason.SHADOWED_BY_NATIVE_TABLE)
                 self._record_trace_candidate(
                     trace,
@@ -1637,6 +1632,7 @@ class ExcelReader:
                         stop_marker=(
                             next(iter(candidate_markers)) if len(candidate_markers) == 1 else None
                         ),
+                        has_match_before_near=has_match_before_near,
                     ),
                 )
                 if stop_sheet:
@@ -2199,10 +2195,10 @@ class ExcelReader:
                 for match in result.matches
             )
             reasons = list(draft.reasons)
-            if draft.produced_matches and not selected and not reasons:
-                if near is not None:
-                    reasons.append(CandidateReason.FARTHER_FROM_NEAR)
-                elif any(
+            if draft.has_match_before_near and not selected and near is not None:
+                reasons.append(CandidateReason.FARTHER_FROM_NEAR)
+            elif draft.produced_matches and not selected and not reasons:
+                if any(
                     match.source is MatchSource.NATIVE_TABLE
                     and match.sheet == draft.sheet
                     and match.header_row == draft.header_row
