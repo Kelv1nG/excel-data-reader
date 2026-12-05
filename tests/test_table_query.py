@@ -405,8 +405,12 @@ def test_explain_reports_partial_headers_and_scan_limit(messy_workbook_path: Pat
         candidate.reasons == (CandidateReason.MISSING_REQUIRED_HEADERS,)
         for candidate in missing.candidates
     )
-    assert limited.scans[0].completed is False
-    assert limited.scans[0].diagnostics[0].code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
+    scan = limited.scans[0]
+    assert scan.completed is False
+    assert scan.bounds is not None
+    assert scan.bounds.a1 == "A1:Z100"
+    assert scan.cells_considered == 2_600
+    assert scan.diagnostics[0].code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
 
 
 @pytest.fixture
@@ -857,6 +861,48 @@ def test_explain_reports_proximity_and_sibling_marker_reasons(
     if not native_farther_table:
         expected_reasons += (CandidateReason.FARTHER_FROM_NEAR,)
     assert candidate.reasons == expected_reasons
+
+
+@pytest.mark.parametrize("native_nearer_table", [False, True])
+def test_explain_uses_nearest_eligible_marker_projection_distance(
+    tmp_path: Path, native_nearer_table: bool
+) -> None:
+    path = tmp_path / "marker-projection-distance.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet["A1"] = "ID"
+    sheet["B1"] = "Amount"
+    sheet["E1"] = "ID"
+    sheet["E2"] = "END"
+    sheet["C5"] = "ID"
+    sheet["D5"] = "Amount"
+    sheet["E7"] = "Amount"
+    sheet["F7"] = "ID"
+    sheet["A8"] = "END"
+    sheet["F8"] = "END"
+    if native_nearer_table:
+        sheet.add_table(Table(displayName="NearerOrders", ref="E7:F8"))
+    book.save(path)
+    book.close()
+    query = TableQuery(("id", "amount"), near="E8", body=BodyPolicy.stop_at("end", header="ID"))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    match = report.result.require_one()
+    assert match.range == "E7:F8"
+    assert match.source is (MatchSource.NATIVE_TABLE if native_nearer_table else MatchSource.HEADER)
+    selected = next(candidate for candidate in report.candidates if candidate.selected)
+    assert selected.distance_from_near == 0
+    candidates = {candidate.header_row: candidate for candidate in report.candidates}
+    farther = candidates[1]
+    assert farther.bounds is not None
+    assert farther.bounds.a1 == "A1:E8"
+    assert farther.produced_matches == 2
+    assert farther.reasons == (CandidateReason.FARTHER_FROM_NEAR,)
+    assert farther.distance_from_near == 3  # Distance to A1:B8, the nearer projection.
+    assert candidates[5].reasons == (CandidateReason.MISSING_STOP_MARKER,)
+    assert candidates[5].distance_from_near == 4  # Distance to the evidence bounds C5:D5.
 
 
 def test_ambiguous_header_markers_report_separate_column_addresses(tmp_path: Path) -> None:

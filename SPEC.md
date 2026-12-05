@@ -64,12 +64,17 @@ a `DiscoveryReport`. The report includes:
 An interesting header row contains at least one primary header or alias from the query. Candidate
 reporting is bounded by `max_candidates`; discovery itself retains its existing match limit and
 scan-cell limit. An incomplete report is marked on its corresponding `SheetScan`.
+With `near`, a candidate's `distance_from_near` is the smallest distance to any of its eligible
+match rectangles before proximity filtering. For a candidate with no eligible match, the report
+uses the distance to its reported bounds when available.
 When `near` filters out all eligible matches from a candidate, its reasons include
 `FARTHER_FROM_NEAR` alongside any sibling projection failures.
 When marker search extends beyond a truncated header scan, `SheetScan.bounds` encloses all cells
 inspected by both searches. `SheetScan.cells_considered` counts the distinct coordinates
 inspected across all projections, including only the searched columns on marker-only rows even
-when those columns are noncontiguous. Marker hit caches are keyed by physical search scope.
+when those columns are noncontiguous. If the scan is rejected before inspection because it exceeds
+`max_scan_cells`, `cells_considered` reports the estimated scan area instead. Marker hit caches are
+keyed by physical search scope.
 
 ## Header-discovered body bounds
 

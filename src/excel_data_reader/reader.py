@@ -118,6 +118,7 @@ class _CandidateDraft:
     name: str | None = None
     stop_marker: StopMarkerEvidence | None = None
     has_match_before_near: bool = False
+    match_distance_from_near: int | None = None
 
 
 @dataclass
@@ -1365,6 +1366,11 @@ class ExcelReader:
                         reasons=reasons,
                         name=native.name,
                         has_match_before_near=bool(projected),
+                        match_distance_from_near=(
+                            self._distance_to_match(near, native)
+                            if trace is not None and near is not None and projected
+                            else None
+                        ),
                     ),
                 )
                 for match in projected:
@@ -1465,6 +1471,7 @@ class ExcelReader:
                 rejected_explicit_bottom = False
                 shadowed_by_native = False
                 has_match_before_near = False
+                match_distance_from_near: int | None = None
                 candidate_bottom = header_row
                 candidate_markers: set[StopMarkerEvidence] = set()
                 fixed_stop_marker: StopMarkerEvidence | None = None
@@ -1592,6 +1599,10 @@ class ExcelReader:
                         continue
                     matches.append(match)
                     has_match_before_near = True
+                    if trace is not None and near is not None:
+                        distance = self._distance_to_match(near, match)
+                        if match_distance_from_near is None or distance < match_distance_from_near:
+                            match_distance_from_near = distance
                     if len(matches) >= self.max_candidates:
                         diagnostics.append(
                             Diagnostic(
@@ -1633,6 +1644,7 @@ class ExcelReader:
                             next(iter(candidate_markers)) if len(candidate_markers) == 1 else None
                         ),
                         has_match_before_near=has_match_before_near,
+                        match_distance_from_near=match_distance_from_near,
                     ),
                 )
                 if stop_sheet:
@@ -2207,11 +2219,9 @@ class ExcelReader:
                     reasons.append(CandidateReason.SHADOWED_BY_NATIVE_TABLE)
                 else:
                     reasons.append(CandidateReason.CANDIDATE_LIMIT)
-            distance = (
-                None
-                if near is None or draft.bounds is None
-                else self._distance_to_rectangle(near, draft.bounds)
-            )
+            distance = draft.match_distance_from_near
+            if distance is None and near is not None and draft.bounds is not None:
+                distance = self._distance_to_rectangle(near, draft.bounds)
             candidates.append(
                 DiscoveryCandidate(
                     sheet=draft.sheet,
