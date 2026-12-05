@@ -57,7 +57,7 @@
 
 ### Task 3: CLI, service, and examples
 
-**Files:** Modify `src/excel_data_reader/cli.py`, `src/excel_data_reader/service.py`, `tests/test_cli.py`, `tests/test_service.py`, `tests/test_acceptance.py`, `tests/acceptance/manifest.json`, `README.md`, `examples/README.md` and an example if useful.
+**Files:** Modify `src/excel_data_reader/cli.py`, `src/excel_data_reader/service.py`, `tests/test_cli.py`, `tests/test_service.py`, `tests/test_legacy.py`, `tests/test_acceptance.py`, `tests/acceptance/manifest.json`, `README.md`, `examples/README.md` and an example if useful.
 
 **Interfaces:** Consume the Task 1 policy interface. Add `--stop-header HEADER` for marker modes, mutually exclusive with `--stop-columns`; set analysis schema version `1.3`. Generic serialization emits nullable `marker_header` alongside the unchanged `marker_columns` field.
 
