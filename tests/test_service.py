@@ -127,6 +127,7 @@ def test_find_analysis_serializes_marker_policy_and_evidence(
     assert body["mode"] == mode
     assert body["marker"] == "end-table"
     assert body["marker_columns"] == ["A", "D"]
+    assert body["marker_header"] is None
     marker = {"coordinate": {"row": 6, "column": 4}, "raw_text": "End_Table"}
     assert discovery["candidates"][0]["stop_marker"] == marker
     assert discovery["result"]["matches"][0]["stop_marker"] == marker
@@ -135,7 +136,30 @@ def test_find_analysis_serializes_marker_policy_and_evidence(
     assert [column["source_column"] for column in table["match"]["columns"]] == [3, 1]
     assert table["total_row_count"] == len(expected_values)
     assert [[cell["value"] for cell in row["cells"]] for row in table["rows"]] == expected_values
-    assert payload["schema_version"] == "1.2"
+    assert payload["schema_version"] == "1.3"
+
+
+def test_find_analysis_serializes_the_authored_stop_header_selector() -> None:
+    query = TableQuery(
+        ("order id", "amount"),
+        sheet="Marker Boundaries",
+        body=BodyPolicy.stop_at("ORD-102", header=" Order_ID "),
+    )
+    request = AnalysisRequest.find_tables(query, include_rows=True)
+
+    response = analyze_workbook(WORKBOOKS / "marker_boundaries.xlsx", request)
+    payload = json.loads(response.to_json())
+
+    assert payload["schema_version"] == "1.3"
+    assert response.status is AnalysisStatus.SUCCESS
+    discovery = payload["discovery"]
+    body = discovery["query"]["body"]
+    assert body["marker_header"] == " Order_ID "
+    assert body["marker_columns"] is None
+    match = discovery["result"]["matches"][0]
+    assert match["data_end_row"] == 7
+    assert match["stop_marker"] == {"coordinate": {"row": 7, "column": 1}, "raw_text": "ORD-102"}
+    assert payload["tables"][0]["total_row_count"] == 3
 
 
 @pytest.mark.parametrize(

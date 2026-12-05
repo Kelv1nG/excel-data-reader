@@ -67,6 +67,9 @@ def _parser() -> argparse.ArgumentParser:
     find.add_argument(
         "--stop-columns", metavar="A,D", help="comma-separated physical columns to search"
     )
+    find.add_argument(
+        "--stop-header", metavar="HEADER", help="required logical header whose column to search"
+    )
     find.add_argument("--json", action="store_true", dest="as_json")
     return parser
 
@@ -112,18 +115,22 @@ def _body_policy(args: argparse.Namespace) -> BodyPolicy:
             raise ValueError(f"--body {args.body} requires --stop-marker")
         if args.blank_rows is not None:
             raise ValueError("--blank-rows requires --body blank-rows")
+        if args.stop_header is not None and args.stop_columns is not None:
+            raise ValueError("--stop-header and --stop-columns are mutually exclusive")
         columns = (
             tuple(column.strip() for column in args.stop_columns.split(","))
             if args.stop_columns is not None
             else None
         )
         create_policy = BodyPolicy.stop_before if args.body == "stop-before" else BodyPolicy.stop_at
-        return create_policy(args.stop_marker, columns=columns)
+        return create_policy(args.stop_marker, columns=columns, header=args.stop_header)
 
     if args.stop_marker is not None:
         raise ValueError("--stop-marker requires --body stop-before or stop-at")
     if args.stop_columns is not None:
         raise ValueError("--stop-columns requires --body stop-before or stop-at")
+    if args.stop_header is not None:
+        raise ValueError("--stop-header requires --body stop-before or stop-at")
     if args.body == "blank-rows":
         blank_rows = 2 if args.blank_rows is None else args.blank_rows
         return BodyPolicy.until_blank_rows(blank_rows)

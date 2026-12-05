@@ -93,6 +93,26 @@
       }
     },
     {
+      "id": "marker-stop-before-searches-required-header-column",
+      "workbook": "../../examples/workbooks/marker_boundaries.xlsx",
+      "operation": "query",
+      "query": {
+        "required_headers": ["order id", "amount"],
+        "sheet": "Marker Boundaries",
+        "body": {"mode": "stop_before", "marker": "ORD-102", "header": "order id"}
+      },
+      "expected": {
+        "source": "header",
+        "range": "A4:B5",
+        "row_count": 1,
+        "source_columns": [1, 2],
+        "cells": {
+          "A5": "ORD-101",
+          "B5": 125.5
+        }
+      }
+    },
+    {
       "id": "structured-alias-and-optional-fields",
       "workbook": "../../examples/workbooks/scattered_headers.xlsx",
       "operation": "query",

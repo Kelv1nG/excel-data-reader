@@ -192,13 +192,16 @@ The matrix examples are split into:
 Workbook `workbooks/marker_boundaries.xlsx` contains a blank row inside the order data, a blank
 row after the last order, and the marker `End of orders` in D9.
 
-`10_marker_boundaries.py` uses two policies on the same header-inferred table:
+`10_marker_boundaries.py` demonstrates three marker scopes on the same header-inferred table.
 
 - `BodyPolicy.stop_before("end_of_orders")` searches all physical columns, keeps the internal
   blank row 6, and ends at row 7 before the blank separator.
 - `BodyPolicy.stop_at("end_of_orders", columns=("D",))` searches column D and includes every row
   through row 9. The output contains only the selected order ID and amount columns, so the
   marker row has two blank values.
+- `BodyPolicy.stop_before("ORD-102", header="order id")` searches the selected order ID
+  column. It stops before the marker in A7 and trims the blank row immediately before it,
+  leaving row 5 as the only data row.
 
 ## Reusable API recipes
 

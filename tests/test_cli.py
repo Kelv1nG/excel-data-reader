@@ -177,6 +177,45 @@ def test_find_command_resolves_marker_body(
     assert match["stop_marker"] == {"coordinate": {"row": 6, "column": 4}, "raw_text": "End_Table"}
 
 
+def test_find_command_scopes_marker_search_to_the_stop_header(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "header-marker.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Amount", "Notes", "Order ID"])
+    sheet.append([10, "End", "A"])
+    sheet.append([20, None, "End"])
+    sheet.append([30, None, "B"])
+    workbook.save(path)
+    workbook.close()
+
+    exit_code = main(
+        [
+            "find",
+            str(path),
+            "--headers",
+            "order id,amount",
+            "--body",
+            "stop-before",
+            "--stop-marker",
+            "end",
+            "--stop-header",
+            "order id",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert not captured.err
+    payload = json.loads(captured.out)
+    body = payload["query"]["body"]
+    assert body["marker_header"] == "order id"
+    assert body["marker_columns"] is None
+    match = payload["result"]["matches"][0]
+    assert match["data_end_row"] == 2
+    assert match["stop_marker"] == {"coordinate": {"row": 3, "column": 3}, "raw_text": "End"}
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 def test_find_command_returns_two_for_incomplete_marker_discovery(
     tmp_path: Path, capsys, as_json: bool
@@ -224,6 +263,20 @@ def test_find_command_returns_two_for_incomplete_marker_discovery(
         (["--body", "stop-at", "--stop-marker", "_ -"], "marker must be nonempty"),
         (["--stop-marker", "end"], "--stop-marker requires"),
         (["--body", "last-populated", "--stop-columns", "D"], "--stop-columns requires"),
+        (["--stop-header", "id"], "--stop-header requires"),
+        (
+            [
+                "--body",
+                "stop-at",
+                "--stop-marker",
+                "end",
+                "--stop-columns",
+                "D",
+                "--stop-header",
+                "id",
+            ],
+            "--stop-header and --stop-columns are mutually exclusive",
+        ),
         (
             ["--body", "stop-at", "--stop-marker", "end", "--bottom-row", "20"],
             "--bottom-row requires --body explicit",
@@ -254,4 +307,26 @@ def test_find_command_rejects_invalid_marker_options_before_opening(
     captured = capsys.readouterr()
     assert exit_code == 2
     assert message in captured.err
+    assert not captured.out
+
+
+def test_find_command_rejects_an_undeclared_stop_header(capsys) -> None:
+    exit_code = main(
+        [
+            "find",
+            str(WORKBOOKS / "marker_boundaries.xlsx"),
+            "--headers",
+            "order id,amount",
+            "--body",
+            "stop-at",
+            "--stop-marker",
+            "ORD-102",
+            "--stop-header",
+            "unknown",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "INVALID_HEADER_QUERY" in captured.err
     assert not captured.out

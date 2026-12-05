@@ -51,9 +51,13 @@ def _body(value: Mapping[str, Any] | None) -> BodyPolicy:
     if mode is BodyPolicyMode.LAST_POPULATED:
         return BodyPolicy.last_populated()
     if mode is BodyPolicyMode.STOP_BEFORE:
-        return BodyPolicy.stop_before(value["marker"], columns=value.get("columns"))
+        return BodyPolicy.stop_before(
+            value["marker"], columns=value.get("columns"), header=value.get("header")
+        )
     if mode is BodyPolicyMode.STOP_AT:
-        return BodyPolicy.stop_at(value["marker"], columns=value.get("columns"))
+        return BodyPolicy.stop_at(
+            value["marker"], columns=value.get("columns"), header=value.get("header")
+        )
     return BodyPolicy.through_row(int(value["bottom_row"]))
 
 

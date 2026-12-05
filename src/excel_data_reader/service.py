@@ -41,7 +41,7 @@ from excel_data_reader.security import (
 )
 from excel_data_reader.serialization import JSON_VALUE_SCHEMA_VERSION, to_json
 
-ANALYSIS_SCHEMA_VERSION = "1.2"
+ANALYSIS_SCHEMA_VERSION = "1.3"
 
 
 class AnalysisOperation(StrEnum):

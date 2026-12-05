@@ -72,9 +72,10 @@ if response.status is AnalysisStatus.SUCCESS:
 ```
 
 `analyze_workbook(path, request, ...)` provides the same contract for an existing file. The
-response includes an analysis schema version, typed-value schema version, sanitized source name,
+response includes analysis schema version `1.3`, typed-value schema version, sanitized source name,
 optional workbook inventory, discovery evidence, bounded extracted rows, stable diagnostics, and
-archive inspection metadata. Full host paths are not returned.
+archive inspection metadata. The discovery query's body includes nullable `marker_header` and
+`marker_columns` fields. Full host paths are not returned.
 
 The default `WorkbookPolicy` permits supported Excel extensions and applies a file-size and
 signature check to every input. OOXML files receive additional compressed and expanded size,
@@ -165,11 +166,16 @@ Header-inferred tables support these body policies:
   immediately before it while preserving internal blank rows.
 - `BodyPolicy.stop_at("end_of_orders", columns=("D",))` includes every row through the marker,
   including blank rows, and returns only the query's selected columns.
+- `BodyPolicy.stop_before("ORD-102", header="order id")` searches the column selected for
+  the required `order id` field and ends before the matching row.
 
-Marker policies match the full normalized text of exactly one cell below the header. Omit
-`columns` to search every physical column in the scan rectangle, or supply Excel column
-letters to restrict the search. In the `stop_at` example, column D can determine the final row
-even when the query selects only columns A and B. See the runnable
+Marker policies match the full normalized text of exactly one cell below the header. Use
+`header` to follow a required `TableQuery` field across workbooks when its physical column
+moves. The selector can be the required field's name or one of its declared aliases. Use
+`columns` with Excel column letters to restrict the search to fixed physical columns. A
+physical marker column can lie outside the selected output columns, as column D does in
+the `stop_at` example. Supply at most one scope option. Omit both to search every physical
+column in the scan rectangle. See the runnable
 [`examples/10_marker_boundaries.py`](examples/10_marker_boundaries.py).
 
 Native Excel Tables always retain their authored boundaries.
@@ -408,10 +414,18 @@ excel-data-reader find examples/workbooks/marker_boundaries.xlsx `
   --body stop-at `
   --stop-marker "end_of_orders" `
   --stop-columns D
+
+excel-data-reader find examples/workbooks/marker_boundaries.xlsx `
+  --headers "order id,amount" `
+  --sheet "Marker Boundaries" `
+  --body stop-before `
+  --stop-marker "ORD-102" `
+  --stop-header "order id"
 ```
 
-`--body stop-before` and `--body stop-at` require `--stop-marker`. Omit `--stop-columns` to
-search every physical column within the scan bounds.
+`--body stop-before` and `--body stop-at` require `--stop-marker`. These modes accept either
+`--stop-header` for a required header or `--stop-columns` for physical Excel columns.
+Omit both to search every physical column within the scan bounds.
 
 `find` exits with `0` for one match, `2` for no match, invalid input, or incomplete discovery,
 and `3` for ambiguity. JSON output serializes the same public inventory and discovery-report

@@ -8,10 +8,11 @@ WORKBOOK = Path(__file__).parent / "workbooks" / "marker_boundaries.xlsx"
 
 
 def main() -> None:
-    """Print the selected rows for both marker boundary policies."""
+    """Print the selected rows for three marker search scopes."""
     policies = (
         BodyPolicy.stop_before("end_of_orders"),
         BodyPolicy.stop_at("end_of_orders", columns=("D",)),
+        BodyPolicy.stop_before("ORD-102", header="order id"),
     )
 
     with ExcelReader.open(WORKBOOK) as reader:
