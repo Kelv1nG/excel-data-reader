@@ -61,6 +61,7 @@ def test_stop_before_preserves_marker_text_and_freezes_columns() -> None:
     assert policy.mode is BodyPolicyMode.STOP_BEFORE
     assert policy.marker == " End_of_Table "
     assert policy.marker_columns == ("A", "XFD")
+    assert policy.marker_header is None
 
 
 def test_stop_at_searches_all_columns_by_default() -> None:
@@ -69,6 +70,42 @@ def test_stop_at_searches_all_columns_by_default() -> None:
     assert policy.mode is BodyPolicyMode.STOP_AT
     assert policy.marker == "Section 2"
     assert policy.marker_columns is None
+    assert policy.marker_header is None
+
+
+@pytest.mark.parametrize(
+    ("factory", "mode"),
+    [
+        (BodyPolicy.stop_before, BodyPolicyMode.STOP_BEFORE),
+        (BodyPolicy.stop_at, BodyPolicyMode.STOP_AT),
+    ],
+)
+def test_marker_policy_selects_a_logical_header(factory, mode: BodyPolicyMode) -> None:
+    policy = factory("End", header="order id")
+
+    assert policy.mode is mode
+    assert policy.marker_header == "order id"
+    assert policy.marker_columns is None
+
+
+@pytest.mark.parametrize("header", [123, "", " _-\u00a0"])
+def test_marker_header_requires_nonempty_normalized_text(header) -> None:
+    with pytest.raises(ValueError, match="marker_header must be nonempty text after normalization"):
+        BodyPolicy.stop_before("End", header=header)
+
+
+def test_marker_policy_rejects_both_header_and_columns() -> None:
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        BodyPolicy.stop_at("End", columns=("A",), header="order id")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [BodyPolicy.until_blank_rows(), BodyPolicy.last_populated(), BodyPolicy.through_row(5)],
+)
+def test_marker_header_requires_a_marker_mode(policy: BodyPolicy) -> None:
+    with pytest.raises(ValueError, match="require a marker body policy"):
+        replace(policy, marker_header="order id")
 
 
 @pytest.mark.parametrize("marker", [None, 123, "", " _-\u00a0"])
@@ -87,8 +124,9 @@ def test_marker_policy_rejects_invalid_columns(columns) -> None:
 
 
 def test_direct_marker_policy_validates_and_freezes_columns() -> None:
-    policy = BodyPolicy(BodyPolicyMode.STOP_AT, marker="End", marker_columns=("aa",))
+    policy = BodyPolicy(BodyPolicyMode.STOP_AT, 2, None, "End", ("aa",))
 
+    assert policy.marker == "End"
     assert policy.marker_columns == ("AA",)
 
 

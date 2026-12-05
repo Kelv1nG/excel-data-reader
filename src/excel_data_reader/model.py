@@ -73,8 +73,8 @@ class MatrixBoundarySource(StrEnum):
 class BodyPolicy:
     """Choose how a header-discovered table body ends.
 
-    Native Excel Tables always keep their authored boundary. Marker policies
-    apply to ordinary and multilevel header-inferred bodies.
+    Native Excel Tables always keep their authored boundary. Header-scoped
+    markers apply to ordinary header-inferred bodies.
     """
 
     mode: BodyPolicyMode = BodyPolicyMode.BLANK_ROWS
@@ -82,6 +82,7 @@ class BodyPolicy:
     bottom_row: int | None = None
     marker: str | None = None
     marker_columns: tuple[str, ...] | None = None
+    marker_header: str | None = None
 
     def __post_init__(self) -> None:
         """Normalize the mode and reject inconsistent boundary settings."""
@@ -98,6 +99,13 @@ class BodyPolicy:
         if self.mode in (BodyPolicyMode.STOP_BEFORE, BodyPolicyMode.STOP_AT):
             if not isinstance(self.marker, str) or not normalize_header(self.marker):
                 raise ValueError("marker must be nonempty text after normalization")
+            if self.marker_header is not None:
+                if self.marker_columns is not None:
+                    raise ValueError("marker_header and marker_columns are mutually exclusive")
+                if not isinstance(self.marker_header, str) or not normalize_header(
+                    self.marker_header
+                ):
+                    raise ValueError("marker_header must be nonempty text after normalization")
             columns = self._marker_columns_tuple(self.marker_columns)
             if columns is not None:
                 normalized_columns = []
@@ -114,15 +122,21 @@ class BodyPolicy:
                 if len(set(normalized_columns)) != len(normalized_columns):
                     raise ValueError("marker columns must be unique")
                 object.__setattr__(self, "marker_columns", tuple(normalized_columns))
-        elif self.marker is not None or self.marker_columns is not None:
-            raise ValueError("marker and marker_columns require a marker body policy")
+        elif (
+            self.marker is not None
+            or self.marker_columns is not None
+            or self.marker_header is not None
+        ):
+            raise ValueError(
+                "marker, marker_columns, and marker_header require a marker body policy"
+            )
 
     @staticmethod
     def _marker_columns_tuple(columns: Sequence[str] | None) -> tuple[str, ...] | None:
         """Freeze optional marker columns and reject non-sequence or empty input.
 
         Args:
-            columns: Physical Excel column letters, or None to search every scan column.
+            columns: Physical Excel column letters, or None when no letters are specified.
         """
 
         if columns is None:
@@ -160,31 +174,45 @@ class BodyPolicy:
         return cls(BodyPolicyMode.EXPLICIT, bottom_row=bottom_row)
 
     @classmethod
-    def stop_before(cls, marker: str, *, columns: Sequence[str] | None = None) -> BodyPolicy:
+    def stop_before(
+        cls, marker: str, *, columns: Sequence[str] | None = None, header: str | None = None
+    ) -> BodyPolicy:
         """End a discovered body before the marker row and trim trailing blanks.
+
+        Omit both scopes to search every scan column.
 
         Args:
             marker: Authored text to match after exact normalization.
-            columns: Physical Excel columns to search, or None to search every scan column.
+            columns: Physical Excel columns to search, exclusive with header.
+            header: Required query header or alias whose selected column to search.
         """
 
         return cls(
             BodyPolicyMode.STOP_BEFORE,
             marker=marker,
             marker_columns=cls._marker_columns_tuple(columns),
+            marker_header=header,
         )
 
     @classmethod
-    def stop_at(cls, marker: str, *, columns: Sequence[str] | None = None) -> BodyPolicy:
+    def stop_at(
+        cls, marker: str, *, columns: Sequence[str] | None = None, header: str | None = None
+    ) -> BodyPolicy:
         """End a discovered body at the marker row, including that row.
+
+        Omit both scopes to search every scan column.
 
         Args:
             marker: Authored text to match after exact normalization.
-            columns: Physical Excel columns to search, or None to search every scan column.
+            columns: Physical Excel columns to search, exclusive with header.
+            header: Required query header or alias whose selected column to search.
         """
 
         return cls(
-            BodyPolicyMode.STOP_AT, marker=marker, marker_columns=cls._marker_columns_tuple(columns)
+            BodyPolicyMode.STOP_AT,
+            marker=marker,
+            marker_columns=cls._marker_columns_tuple(columns),
+            marker_header=header,
         )
 
 
