@@ -393,6 +393,20 @@ def test_matrix_query_validates_level_names_rows_columns_and_aliases(tmp_path: P
     assert captured.value.diagnostics[0].code is DiagnosticCode.INVALID_MATRIX_QUERY
 
 
+@pytest.mark.parametrize("body", [BodyPolicy.stop_before("end"), BodyPolicy.stop_at("end")])
+def test_matrix_query_rejects_marker_body_policy(tmp_path: Path, body: BodyPolicy) -> None:
+    path = tmp_path / "matrix-marker.xlsx"
+    _save_merged_matrix(path)
+    query = MatrixQuery(("Country Identifier",), sheet="Matrix", body=body)
+
+    with ExcelReader.open(path) as reader, pytest.raises(ExcelDataReaderError) as caught:
+        reader.find_matrices(query)
+
+    (diagnostic,) = caught.value.diagnostics
+    assert diagnostic.code is DiagnosticCode.INVALID_MATRIX_QUERY
+    assert diagnostic.sheet == "Matrix"
+
+
 def test_matrix_discovery_uses_the_legacy_xls_adapter(tmp_path: Path) -> None:
     path = tmp_path / "matrix.xls"
     workbook = xlwt.Workbook()

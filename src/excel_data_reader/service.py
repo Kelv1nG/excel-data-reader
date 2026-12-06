@@ -41,7 +41,7 @@ from excel_data_reader.security import (
 )
 from excel_data_reader.serialization import JSON_VALUE_SCHEMA_VERSION, to_json
 
-ANALYSIS_SCHEMA_VERSION = "1.1"
+ANALYSIS_SCHEMA_VERSION = "1.3"
 
 
 class AnalysisOperation(StrEnum):
@@ -151,7 +151,7 @@ class AnalysisResponse:
     inspection: WorkbookInspection | None = None
 
     def to_json(self, *, indent: int | None = None) -> str:
-        """Serialize the complete response using the stable typed-value schema.
+        """Serialize the response with typed values and any stop marker evidence.
 
         Args:
             indent: Number of spaces used for pretty-printing, or ``None`` for
@@ -328,15 +328,18 @@ def _analyze_path(
                 raise AssertionError("validated find_tables request has no query")
             discovery = reader.explain(request.query)
             match_count = len(discovery.selected_matches)
+            incomplete = any(d.code is Code.SCAN_LIMIT_EXCEEDED for d in discovery.diagnostics)
             status = (
-                AnalysisStatus.NO_MATCH
+                AnalysisStatus.ERROR
+                if incomplete
+                else AnalysisStatus.NO_MATCH
                 if match_count == 0
                 else AnalysisStatus.AMBIGUOUS
                 if match_count > 1
                 else AnalysisStatus.SUCCESS
             )
             tables: tuple[ExtractedTable, ...] = ()
-            if request.include_rows and match_count == 1:
+            if request.include_rows and status is AnalysisStatus.SUCCESS:
                 table = reader.extract(discovery.selected_matches[0])
                 rows = table.rows[: request.max_output_rows]
                 tables = (

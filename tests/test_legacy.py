@@ -3,13 +3,19 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+import xlwt
+
 from excel_data_reader import (
     ANALYSIS_SCHEMA_VERSION,
     AnalysisRequest,
     AnalysisStatus,
+    BodyPolicy,
+    Coordinate,
     DiagnosticCode,
     ExcelReader,
     Severity,
+    StopMarkerEvidence,
     TableQuery,
     WorkbookFormat,
     analyze_workbook,
@@ -74,13 +80,85 @@ def test_xls_reader_supports_anchor_relative_values() -> None:
     assert match.value == 1250.0
 
 
+def test_xls_reader_resolves_marker_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-markers.xls"
+    workbook = xlwt.Workbook()
+    sheet = workbook.add_sheet("Legacy Markers")
+    sheet.write(0, 0, "ID")
+    sheet.write(0, 2, "Amount")
+    sheet.write(1, 0, "L-001")
+    sheet.write(1, 2, 18.5)
+    sheet.write(3, 0, "L-002")
+    sheet.write(3, 2, 44.0)
+    sheet.write(5, 3, "\uff25\uff2e\uff24_table")
+    workbook.save(str(path))
+
+    with ExcelReader.open(path) as reader:
+        before = reader.query_tables(
+            TableQuery(("amount", "id"), body=BodyPolicy.stop_before("end-table"))
+        ).require_one()
+        at = reader.query_tables(
+            TableQuery(("amount", "id"), body=BodyPolicy.stop_at("end-table", columns=("D",)))
+        ).require_one()
+        before_data = reader.extract(before)
+        at_data = reader.extract(at)
+
+    assert before.range == "A1:C4"
+    assert before_data.values == ((18.5, "L-001"), (None, None), (44.0, "L-002"))
+    assert before_data.rows[-1].cells[0].address == "C4"
+    assert at.range == "A1:C6"
+    assert at_data.values[-2:] == ((None, None), (None, None))
+    assert (
+        before.stop_marker
+        == at.stop_marker
+        == StopMarkerEvidence(Coordinate(6, 4), "\uff25\uff2e\uff24_table")
+    )
+
+
+@pytest.mark.parametrize("marker", ["=END", "#N/A"])
+def test_xls_marker_matches_authored_text_that_resembles_a_formula_or_error(
+    tmp_path: Path, marker: str
+) -> None:
+    path = tmp_path / "legacy-text-marker.xls"
+    workbook = xlwt.Workbook()
+    sheet = workbook.add_sheet("Markers")
+    sheet.write(0, 0, "ID")
+    sheet.write(1, 0, "L-001")
+    sheet.write(2, 0, marker)
+    sheet.row(3).set_cell_error(0, "#N/A!")
+    workbook.save(str(path))
+
+    with ExcelReader.open(path, value_mode="both") as reader:
+        result = reader.query_tables(TableQuery(("id",), body=BodyPolicy.stop_at(marker)))
+        match = result.require_one()
+        table = reader.extract(match)
+
+    assert match.stop_marker == StopMarkerEvidence(Coordinate(3, 1), marker)
+    assert table.values == (("L-001",), (marker,))
+
+
+def test_xls_marker_excludes_real_error_cells(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-error-marker.xls"
+    workbook = xlwt.Workbook()
+    sheet = workbook.add_sheet("Markers")
+    sheet.write(0, 0, "ID")
+    sheet.row(1).set_cell_error(0, "#N/A!")
+    workbook.save(str(path))
+
+    with ExcelReader.open(path) as reader:
+        result = reader.query_tables(TableQuery(("id",), body=BodyPolicy.stop_at("#N/A")))
+
+    assert not result.matches
+    assert result.diagnostics[0].code is DiagnosticCode.STOP_MARKER_NOT_FOUND
+
+
 def test_xls_path_analysis_uses_the_versioned_service_contract() -> None:
     response = analyze_workbook(
         WORKBOOK,
         AnalysisRequest.find_tables(_query(), include_rows=True),
     )
 
-    assert response.schema_version == ANALYSIS_SCHEMA_VERSION == "1.1"
+    assert response.schema_version == ANALYSIS_SCHEMA_VERSION == "1.3"
     assert response.status is AnalysisStatus.SUCCESS
     assert response.inspection is not None
     assert response.inspection.format is WorkbookFormat.LEGACY_XLS

@@ -7,7 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from excel_data_reader.diagnostics import ExcelDataReaderError
+from excel_data_reader.diagnostics import DiagnosticCode, ExcelDataReaderError
 from excel_data_reader.model import (
     BodyPolicy,
     DiscoveryReport,
@@ -56,11 +56,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     find.add_argument(
         "--body",
-        choices=("blank-rows", "last-populated", "explicit"),
+        choices=("blank-rows", "last-populated", "explicit", "stop-before", "stop-at"),
         default="blank-rows",
     )
-    find.add_argument("--blank-rows", type=int, default=2)
+    find.add_argument(
+        "--blank-rows", type=int, help="consecutive blank rows to stop at (default: 2)"
+    )
     find.add_argument("--bottom-row", type=int)
+    find.add_argument("--stop-marker", metavar="TEXT", help="cell text for a marker body boundary")
+    find.add_argument(
+        "--stop-columns", metavar="A,D", help="comma-separated physical columns to search"
+    )
+    find.add_argument(
+        "--stop-header", metavar="HEADER", help="required logical header whose column to search"
+    )
     find.add_argument("--json", action="store_true", dest="as_json")
     return parser
 
@@ -99,13 +108,33 @@ def _body_policy(args: argparse.Namespace) -> BodyPolicy:
         args: Parsed command-line namespace containing body options.
     """
 
+    if args.bottom_row is not None and args.body != "explicit":
+        raise ValueError("--bottom-row requires --body explicit")
+    if args.body in ("stop-before", "stop-at"):
+        if args.stop_marker is None:
+            raise ValueError(f"--body {args.body} requires --stop-marker")
+        if args.blank_rows is not None:
+            raise ValueError("--blank-rows requires --body blank-rows")
+        if args.stop_header is not None and args.stop_columns is not None:
+            raise ValueError("--stop-header and --stop-columns are mutually exclusive")
+        columns = (
+            tuple(column.strip() for column in args.stop_columns.split(","))
+            if args.stop_columns is not None
+            else None
+        )
+        create_policy = BodyPolicy.stop_before if args.body == "stop-before" else BodyPolicy.stop_at
+        return create_policy(args.stop_marker, columns=columns, header=args.stop_header)
+
+    if args.stop_marker is not None:
+        raise ValueError("--stop-marker requires --body stop-before or stop-at")
+    if args.stop_columns is not None:
+        raise ValueError("--stop-columns requires --body stop-before or stop-at")
+    if args.stop_header is not None:
+        raise ValueError("--stop-header requires --body stop-before or stop-at")
     if args.body == "blank-rows":
-        if args.bottom_row is not None:
-            raise ValueError("--bottom-row requires --body explicit")
-        return BodyPolicy.until_blank_rows(args.blank_rows)
+        blank_rows = 2 if args.blank_rows is None else args.blank_rows
+        return BodyPolicy.until_blank_rows(blank_rows)
     if args.body == "last-populated":
-        if args.bottom_row is not None:
-            raise ValueError("--bottom-row requires --body explicit")
         return BodyPolicy.last_populated()
     if args.bottom_row is None:
         raise ValueError("--body explicit requires --bottom-row")
@@ -215,7 +244,7 @@ def _inspect(args: argparse.Namespace) -> int:
 
 
 def _find(args: argparse.Namespace) -> int:
-    """Execute table discovery and map match cardinality to an exit code.
+    """Print the discovery report and return an exit code for its outcome.
 
     Args:
         args: Parsed find-subcommand arguments.
@@ -228,6 +257,10 @@ def _find(args: argparse.Namespace) -> int:
         print(to_json(report, indent=2))
     else:
         _print_report(args.workbook, report)
+    if any(
+        diagnostic.code is DiagnosticCode.SCAN_LIMIT_EXCEEDED for diagnostic in report.diagnostics
+    ):
+        return 2
     if len(report.selected_matches) == 1:
         return 0
     return 2 if not report.selected_matches else 3
