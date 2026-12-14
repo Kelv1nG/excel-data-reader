@@ -50,6 +50,7 @@ class BodyPolicyMode(StrEnum):
 class CandidateReason(StrEnum):
     OUTSIDE_WITHIN = "outside_within"
     MISSING_REQUIRED_HEADERS = "missing_required_headers"
+    COLUMN_PATTERN_MISMATCH = "column_pattern_mismatch"
     NON_ADJACENT_COLUMNS = "non_adjacent_columns"
     EXPLICIT_BOTTOM_BEFORE_HEADER = "explicit_bottom_before_header"
     MISSING_STOP_MARKER = "missing_stop_marker"
@@ -217,10 +218,22 @@ class BodyPolicy:
 
 
 @dataclass(frozen=True)
+class Capture:
+    """Select a column with a blank header under the supplied output name."""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class SkipBlank:
+    """Match one blank header cell without selecting its column."""
+
+
+@dataclass(frozen=True)
 class TableQuery:
     """A reusable, deterministic header-table query."""
 
-    required_headers: Sequence[str]
+    required_headers: Sequence[str] = ()
     optional_headers: Sequence[str] = ()
     aliases: Mapping[str, Sequence[str]] = field(default_factory=dict)
     sheet: str | None = None
@@ -228,9 +241,12 @@ class TableQuery:
     body: BodyPolicy = field(default_factory=BodyPolicy)
     near: Coordinate | str | None = None
     within: Rectangle | str | None = None
+    column_pattern: Sequence[str | Capture | SkipBlank] | None = field(
+        default=None, metadata={"omit_if_none": True}
+    )
 
     def __post_init__(self) -> None:
-        """Freeze header and alias sequences into deterministic immutable values."""
+        """Freeze header, alias, and pattern sequences into immutable values."""
 
         required = self._headers_tuple(self.required_headers)
         optional = self._headers_tuple(self.optional_headers)
@@ -240,6 +256,11 @@ class TableQuery:
         object.__setattr__(self, "required_headers", required)
         object.__setattr__(self, "optional_headers", optional)
         object.__setattr__(self, "aliases", MappingProxyType(aliases))
+        if self.column_pattern is not None:
+            pattern = self.column_pattern
+            object.__setattr__(
+                self, "column_pattern", (pattern,) if isinstance(pattern, str) else tuple(pattern)
+            )
 
     @staticmethod
     def _headers_tuple(values: Sequence[str] | str) -> tuple[str, ...]:
@@ -599,6 +620,7 @@ class DiscoveryCandidate:
     name: str | None = None
     distance_from_near: int | None = None
     stop_marker: StopMarkerEvidence | None = None
+    pattern_mismatch: Coordinate | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(frozen=True)

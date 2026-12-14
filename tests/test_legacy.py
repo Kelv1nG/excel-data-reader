@@ -11,10 +11,12 @@ from excel_data_reader import (
     AnalysisRequest,
     AnalysisStatus,
     BodyPolicy,
+    Capture,
     Coordinate,
     DiagnosticCode,
     ExcelReader,
     Severity,
+    SkipBlank,
     StopMarkerEvidence,
     TableQuery,
     WorkbookFormat,
@@ -63,6 +65,26 @@ def test_xls_reader_supports_inventory_explicit_ranges_and_sparse_reads() -> Non
     assert not inventory.native_tables
     assert explicit.rows[0].cells[0].value == "L-001"
     assert any(cell.address == "G8" and cell.value == 2190.0 for cell in sparse.cells)
+
+
+def test_xls_reader_resolves_column_patterns(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-pattern.xls"
+    workbook = xlwt.Workbook()
+    sheet = workbook.add_sheet("Legacy Layout")
+    sheet.write(0, 253, "Amount")
+    sheet.write(1, 253, 18.5)
+    sheet.write(1, 255, "ID-1")
+    workbook.save(str(path))
+
+    pattern = ("amount", SkipBlank(), Capture("id"))
+    with ExcelReader.open(path) as reader:
+        match = reader.query_tables(TableQuery(column_pattern=pattern)).require_one()
+        table = reader.extract(match)
+        outside_grid = TableQuery(column_pattern=(*pattern, Capture("outside")))
+        assert not reader.query_tables(outside_grid).matches
+
+    assert table.records() == ({"Amount": 18.5, "id": "ID-1"},)
+    assert table.rows[0].cells[1].coordinate == Coordinate(2, 256)
 
 
 def test_xls_reader_supports_anchor_relative_values() -> None:

@@ -51,7 +51,12 @@ def to_jsonable(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: to_jsonable(getattr(value, field.name)) for field in fields(value)}
+        result = {}
+        for field in fields(value):
+            item = getattr(value, field.name)
+            if item is not None or not field.metadata.get("omit_if_none"):
+                result[field.name] = to_jsonable(item)
+        return result
     if isinstance(value, Mapping):
         return {str(key): to_jsonable(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
