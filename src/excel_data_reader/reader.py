@@ -31,6 +31,7 @@ from excel_data_reader.model import (
     BodyPolicy,
     BodyPolicyMode,
     CandidateReason,
+    Capture,
     CellData,
     ColumnInfo,
     Confidence,
@@ -60,6 +61,7 @@ from excel_data_reader.model import (
     SheetData,
     SheetInfo,
     SheetScan,
+    SkipBlank,
     StopMarkerEvidence,
     TableData,
     TableMatch,
@@ -94,6 +96,20 @@ class _HeaderField:
 
 
 @dataclass(frozen=True)
+class _ColumnPattern:
+    entries: tuple[_HeaderField | Capture | SkipBlank, ...]
+    first_named_offset: int
+    last_named_offset: int
+
+
+@dataclass(frozen=True)
+class _HeaderProjection:
+    bounds: Rectangle
+    columns: tuple[ColumnInfo, ...]
+    mismatch: Coordinate | None = None
+
+
+@dataclass(frozen=True)
 class _MatrixSectionField:
     requested: str
     accepted: frozenset[str]
@@ -119,6 +135,7 @@ class _CandidateDraft:
     stop_marker: StopMarkerEvidence | None = None
     has_match_before_near: bool = False
     match_distance_from_near: int | None = None
+    pattern_mismatch: Coordinate | None = None
 
 
 @dataclass
@@ -1289,6 +1306,12 @@ class ExcelReader:
 
         self._require_open()
         fields = self._compile_table_query(query)
+        pattern = self._compile_column_pattern(query, fields)
+        named_fields = (
+            fields
+            if pattern is None
+            else tuple(entry for entry in pattern.entries if isinstance(entry, _HeaderField))
+        )
         within = self._coerce_query_rectangle(query.within, sheet=query.sheet)
         near = self._coerce_query_coordinate(query.near, sheet=query.sheet)
         marker = query.body.marker
@@ -1321,12 +1344,21 @@ class ExcelReader:
         matches: list[TableMatch] = []
         diagnostics: list[Diagnostic] = []
         structural_signatures: set[tuple[str, int, tuple[int, ...]]] = set()
+        pattern_tables: dict[tuple[str, int], list[TableMatch]] = {}
 
         for worksheet in worksheets:
             self._checkpoint()
             for table in worksheet.tables.values():
                 self._checkpoint()
                 native = self._table_match(worksheet, table)
+                if pattern is not None:
+                    if native.header_row is not None and (
+                        within is None or within.contains_rectangle(native.bounds)
+                    ):
+                        pattern_tables.setdefault((worksheet.title, native.header_row), []).append(
+                            native
+                        )
+                    continue
                 evidence = self._column_evidence(fields, native.columns)
                 reasons: list[CandidateReason] = []
                 if within is not None and not within.contains_rectangle(native.bounds):
@@ -1378,9 +1410,23 @@ class ExcelReader:
                     structural_signatures.add(self._header_signature(match))
 
         marker_candidates = 0
+        pattern_candidates = 0
+        max_column = (
+            _XLS_MAX_COLUMN
+            if self.workbook_format is WorkbookFormat.LEGACY_XLS
+            else _OOXML_MAX_COLUMN
+        )
         for worksheet in worksheets:
             self._checkpoint()
-            scan_bounds = self._query_scan_bounds(worksheet, within)
+            extra_columns = (
+                len(pattern.entries) - pattern.last_named_offset - 1 if pattern is not None else 0
+            )
+            scan_bounds = self._query_scan_bounds(
+                worksheet,
+                within,
+                extra_columns=extra_columns,
+                max_column=max_column,
+            )
             if scan_bounds is None:
                 if trace is not None:
                     trace.scans.append(SheetScan(worksheet.title, None, 0, True))
@@ -1415,25 +1461,25 @@ class ExcelReader:
                 min_row=scan_bounds.top,
                 max_row=scan_bounds.bottom,
                 min_col=scan_bounds.left,
-                max_col=scan_bounds.right,
+                max_col=min(scan_bounds.right, int(worksheet.max_column)),
             ):
                 self._checkpoint()
                 header_row = row[0].row
                 last_scanned_row = header_row
-                positions: list[list[tuple[int, Any]]] = [[] for _ in fields]
+                positions: list[list[tuple[int, Any]]] = [[] for _ in named_fields]
                 for cell in row:
                     if cell.value is None:
                         continue
                     canonical = normalize_header(cell.value)
-                    for index, field in enumerate(fields):
+                    for index, field in enumerate(named_fields):
                         if canonical in field.accepted:
                             positions[index].append((cell.column, cell.value))
                 if not any(positions):
                     continue
 
-                evidence = self._position_evidence(fields, positions, header_row)
+                evidence = self._position_evidence(named_fields, positions, header_row)
                 evidence_bounds = self._evidence_bounds(evidence, header_row)
-                if self._missing_required_evidence(evidence):
+                if pattern is None and self._missing_required_evidence(evidence):
                     self._record_trace_candidate(
                         trace,
                         _CandidateDraft(
@@ -1450,7 +1496,7 @@ class ExcelReader:
 
                 active = tuple(
                     (field, positions[index])
-                    for index, field in enumerate(fields)
+                    for index, field in enumerate(named_fields)
                     if field.required or positions[index]
                 )
                 duplicate = any(len(found) > 1 for _, found in active)
@@ -1476,15 +1522,108 @@ class ExcelReader:
                 candidate_markers: set[StopMarkerEvidence] = set()
                 fixed_stop_marker: StopMarkerEvidence | None = None
                 reasons: list[CandidateReason] = []
-                for selected in product(*(found for _, found in active)):
-                    selected_columns = tuple(item[0] for item in selected)
-                    if len(set(selected_columns)) != len(selected_columns):
-                        continue
-                    if not query.allow_non_adjacent_columns and not self._columns_are_adjacent(
-                        selected_columns
-                    ):
-                        rejected_non_adjacent = True
-                        continue
+                rejected_pattern = False
+                pattern_mismatch: Coordinate | None = None
+                pattern_bounds: Rectangle | None = None
+                projections = (
+                    ((None, selected) for selected in product(*(found for _, found in active)))
+                    if pattern is None
+                    else (
+                        (projection, ())
+                        for projection in self._column_pattern_projections(
+                            row, pattern, positions[0], scan_bounds.right, max_column
+                        )
+                    )
+                )
+                if pattern is not None and not positions[0]:
+                    reasons.append(CandidateReason.MISSING_REQUIRED_HEADERS)
+                for projection, selected in projections:
+                    if projection is None:
+                        selected_columns = tuple(column for column, _ in selected)
+                        if len(set(selected_columns)) != len(selected_columns):
+                            continue
+                        if not query.allow_non_adjacent_columns and not self._columns_are_adjacent(
+                            selected_columns
+                        ):
+                            rejected_non_adjacent = True
+                            continue
+                    else:
+                        assert pattern is not None
+                        if pattern_candidates >= self.max_candidates:
+                            diagnostics.append(
+                                Diagnostic(
+                                    DiagnosticCode.SCAN_LIMIT_EXCEEDED,
+                                    f"candidate limit of {self.max_candidates} was reached",
+                                    sheet=worksheet.title,
+                                    address=projection.bounds.a1,
+                                )
+                            )
+                            reasons.append(CandidateReason.CANDIDATE_LIMIT)
+                            stop_sheet = True
+                            break
+                        pattern_candidates += 1
+                        if not projection.columns:
+                            rejected_pattern = True
+                            pattern_mismatch = pattern_mismatch or projection.mismatch
+                            continue
+                        selected_columns = tuple(
+                            column.source_column for column in projection.columns
+                        )
+                        bounds = projection.bounds
+                        pattern_bounds = (
+                            bounds
+                            if pattern_bounds is None
+                            else Rectangle(
+                                header_row,
+                                min(bounds.left, pattern_bounds.left),
+                                header_row,
+                                max(bounds.right, pattern_bounds.right),
+                            )
+                        )
+                        native_matches = self._native_pattern_matches(
+                            pattern_tables.get((worksheet.title, header_row), ()),
+                            pattern,
+                            projection,
+                            match_diagnostics,
+                        )
+                        for native in native_matches:
+                            matches.append(native)
+                            produced_matches += 1
+                            candidate_bottom = max(candidate_bottom, native.data_end_row)
+                            self._record_trace_candidate(
+                                trace,
+                                _CandidateDraft(
+                                    sheet=worksheet.title,
+                                    source=MatchSource.NATIVE_TABLE,
+                                    header_row=header_row,
+                                    bounds=native.bounds,
+                                    evidence=evidence,
+                                    produced_matches=1,
+                                    reasons=[],
+                                    name=native.name,
+                                    has_match_before_near=True,
+                                    match_distance_from_near=(
+                                        self._distance_to_match(near, native)
+                                        if trace is not None and near is not None
+                                        else None
+                                    ),
+                                ),
+                            )
+                            if len(matches) >= self.max_candidates:
+                                diagnostics.append(
+                                    Diagnostic(
+                                        DiagnosticCode.SCAN_LIMIT_EXCEEDED,
+                                        f"candidate limit of {self.max_candidates} was reached",
+                                        sheet=worksheet.title,
+                                    )
+                                )
+                                stop_sheet = True
+                                break
+                        if stop_sheet:
+                            break
+                        if native_matches:
+                            shadowed_by_native = True
+                            continue
                     stop_marker = fixed_stop_marker
                     if marker is not None:
                         if (worksheet.title, header_row, selected_columns) in structural_signatures:
@@ -1548,18 +1687,6 @@ class ExcelReader:
                             if marker_field_index is None:
                                 fixed_stop_marker = stop_marker
                         candidate_markers.add(stop_marker)
-                    columns = tuple(
-                        ColumnInfo(
-                            name=self._column_name(raw, index),
-                            source_column=column,
-                            raw_header=raw,
-                            requested_header=field.requested,
-                            header_coordinate=Coordinate(header_row, column),
-                        )
-                        for index, ((field, _), (column, raw)) in enumerate(
-                            zip(active, selected, strict=True), start=1
-                        )
-                    )
                     if (
                         query.body.mode is BodyPolicyMode.EXPLICIT
                         and query.body.bottom_row is not None
@@ -1577,14 +1704,26 @@ class ExcelReader:
                     )
                     candidate_bottom = max(candidate_bottom, bottom)
                     produced_matches += 1
+                    if projection is None:
+                        left, right = min(selected_columns), max(selected_columns)
+                        columns = tuple(
+                            ColumnInfo(
+                                name=self._column_name(raw, index),
+                                source_column=column,
+                                raw_header=raw,
+                                requested_header=field.requested,
+                                header_coordinate=Coordinate(header_row, column),
+                            )
+                            for index, ((field, _), (column, raw)) in enumerate(
+                                zip(active, selected, strict=True), start=1
+                            )
+                        )
+                    else:
+                        left, right = projection.bounds.left, projection.bounds.right
+                        columns = projection.columns
                     match = TableMatch(
                         sheet=worksheet.title,
-                        bounds=Rectangle(
-                            header_row,
-                            min(selected_columns),
-                            max(header_row, bottom),
-                            max(selected_columns),
-                        ),
+                        bounds=Rectangle(header_row, left, max(header_row, bottom), right),
                         columns=columns,
                         data_start_row=header_row + 1,
                         data_end_row=bottom,
@@ -1621,6 +1760,9 @@ class ExcelReader:
                         reasons.append(CandidateReason.EXPLICIT_BOTTOM_BEFORE_HEADER)
                 elif not reasons and shadowed_by_native and not has_match_before_near:
                     reasons.append(CandidateReason.SHADOWED_BY_NATIVE_TABLE)
+                if rejected_pattern:
+                    reasons.append(CandidateReason.COLUMN_PATTERN_MISMATCH)
+                evidence_bounds = pattern_bounds or evidence_bounds
                 self._record_trace_candidate(
                     trace,
                     _CandidateDraft(
@@ -1645,6 +1787,7 @@ class ExcelReader:
                         ),
                         has_match_before_near=has_match_before_near,
                         match_distance_from_near=match_distance_from_near,
+                        pattern_mismatch=pattern_mismatch,
                     ),
                 )
                 if stop_sheet:
@@ -1702,7 +1845,7 @@ class ExcelReader:
                 Diagnostic(
                     DiagnosticCode.TABLE_NOT_FOUND,
                     "no table satisfied the query"
-                    if marker is not None
+                    if marker is not None or pattern is not None
                     else "no table contained all requested headers",
                     sheet=query.sheet,
                 )
@@ -2078,6 +2221,98 @@ class ExcelReader:
             projected.append(replace(match, columns=columns, diagnostics=diagnostics))
         return tuple(projected)
 
+    def _column_pattern_projections(
+        self,
+        row: Sequence[Cell],
+        pattern: _ColumnPattern,
+        anchors: Sequence[tuple[int, Any]],
+        right_limit: int,
+        max_column: int,
+    ) -> Iterator[_HeaderProjection]:
+        """Check each anchored placement and yield its columns or first failing cell.
+
+        Args:
+            row: Scanned header cells, in worksheet order.
+            pattern: Compiled contiguous layout, with fixed offsets for the named fields.
+            anchors: Physical matches for the first named entry.
+            right_limit: Last allowed column, including unmaterialized trailing blanks.
+            max_column: Last column addressable in the workbook format.
+        """
+
+        first_column = cast(int, row[0].column)
+        header_row = cast(int, row[0].row)
+        for anchor, _ in anchors:
+            left = anchor - pattern.first_named_offset
+            right = left + len(pattern.entries) - 1
+            if left < first_column or right > right_limit:
+                excluded_column = left if left < first_column else right_limit + 1
+                coordinate = (
+                    Coordinate(header_row, excluded_column)
+                    if 1 <= excluded_column <= max_column
+                    else None
+                )
+                yield _HeaderProjection(
+                    Rectangle(header_row, anchor, header_row, anchor), (), coordinate
+                )
+                continue
+            bounds = Rectangle(header_row, left, header_row, right)
+            columns: list[ColumnInfo] = []
+            for column, entry in enumerate(pattern.entries, start=left):
+                self._checkpoint()
+                index = column - first_column
+                raw = row[index].value if index < len(row) else None
+                coordinate = Coordinate(header_row, column)
+                if isinstance(entry, _HeaderField):
+                    if raw is None or normalize_header(raw) not in entry.accepted:
+                        yield _HeaderProjection(bounds, (), coordinate)
+                        break
+                    name = str(raw)
+                    requested = entry.requested
+                else:
+                    if raw is not None:
+                        yield _HeaderProjection(bounds, (), coordinate)
+                        break
+                    if isinstance(entry, SkipBlank):
+                        continue
+                    name = requested = entry.name
+                columns.append(ColumnInfo(name, column, raw, requested, coordinate))
+            else:
+                yield _HeaderProjection(bounds, tuple(columns))
+
+    @staticmethod
+    def _native_pattern_matches(
+        native_tables: Sequence[TableMatch],
+        pattern: _ColumnPattern,
+        projection: _HeaderProjection,
+        diagnostics: tuple[Diagnostic, ...],
+    ) -> tuple[TableMatch, ...]:
+        """Apply a pattern projection to native tables supplying all named entries.
+
+        Args:
+            native_tables: Eligible authored tables on the candidate header row.
+            pattern: Compiled layout locating its outermost named entries.
+            projection: Matched header bounds and selected columns.
+            diagnostics: Warnings attached to the matched worksheet header row.
+        """
+
+        first = projection.bounds.left + pattern.first_named_offset
+        last = projection.bounds.left + pattern.last_named_offset
+        return tuple(
+            replace(
+                native,
+                bounds=Rectangle(
+                    native.bounds.top,
+                    min(native.bounds.left, projection.bounds.left),
+                    native.bounds.bottom,
+                    max(native.bounds.right, projection.bounds.right),
+                ),
+                columns=projection.columns,
+                diagnostics=diagnostics,
+            )
+            for native in native_tables
+            if native.bounds.left <= first <= last <= native.bounds.right
+        )
+
     @staticmethod
     def _column_evidence(
         fields: tuple[_HeaderField, ...],
@@ -2235,6 +2470,7 @@ class ExcelReader:
                     name=draft.name,
                     distance_from_near=distance,
                     stop_marker=draft.stop_marker,
+                    pattern_mismatch=draft.pattern_mismatch,
                 )
             )
         return DiscoveryReport(query, result, tuple(trace.scans), tuple(candidates))
@@ -2280,7 +2516,7 @@ class ExcelReader:
         blank_run = 0
         for row in range(header_row + 1, max_row + 1):
             self._checkpoint()
-            if any(worksheet.cell(row, column).value is not None for column in columns):
+            if any(self._read_cell(worksheet, row, column).value is not None for column in columns):
                 last_nonblank = row
                 blank_run = 0
                 continue
@@ -2409,6 +2645,38 @@ class ExcelReader:
 
         required_headers = tuple(query.required_headers)
         optional_headers = tuple(query.optional_headers)
+        pattern = query.column_pattern
+        captured: set[str] = set()
+        if pattern is not None:
+            if required_headers or optional_headers:
+                raise ExcelDataReaderError(
+                    Diagnostic(
+                        DiagnosticCode.INVALID_HEADER_QUERY,
+                        "column_pattern cannot be combined with required or optional headers",
+                        sheet=query.sheet,
+                    )
+                )
+            if not any(isinstance(entry, str) for entry in pattern) or any(
+                not isinstance(entry, (str, Capture, SkipBlank))
+                or (isinstance(entry, Capture) and not isinstance(entry.name, str))
+                for entry in pattern
+            ):
+                raise ExcelDataReaderError(
+                    Diagnostic(
+                        DiagnosticCode.INVALID_HEADER_QUERY,
+                        "column_pattern requires a named header and supports only header strings, "
+                        "Capture names, and SkipBlank entries",
+                        sheet=query.sheet,
+                    )
+                )
+            required_headers = tuple(
+                entry.name if isinstance(entry, Capture) else entry
+                for entry in pattern
+                if not isinstance(entry, SkipBlank)
+            )
+            captured = {
+                normalize_header(entry.name) for entry in pattern if isinstance(entry, Capture)
+            }
         declared = required_headers + optional_headers
         normalized = tuple(normalize_header(header) for header in declared)
         if not required_headers or any(not header for header in normalized):
@@ -2434,7 +2702,7 @@ class ExcelReader:
         owner = dict(field_by_name)
         for raw_key, raw_aliases in query.aliases.items():
             key = normalize_header(raw_key)
-            if key not in field_by_name:
+            if key not in field_by_name or key in captured:
                 raise ExcelDataReaderError(
                     Diagnostic(
                         DiagnosticCode.INVALID_HEADER_QUERY,
@@ -2472,6 +2740,34 @@ class ExcelReader:
             )
             for index, requested in enumerate(declared)
         )
+
+    @staticmethod
+    def _compile_column_pattern(
+        query: TableQuery, fields: tuple[_HeaderField, ...]
+    ) -> _ColumnPattern | None:
+        """Align compiled fields with the physical offsets of a validated layout.
+
+        Args:
+            query: Structured query containing an optional validated pattern declaration.
+            fields: Compiled fields in output order, including any captures.
+        """
+
+        if query.column_pattern is None:
+            return None
+        entries: list[_HeaderField | Capture | SkipBlank] = []
+        named_offsets: list[int] = []
+        field_iter = iter(fields)
+        for offset, entry in enumerate(query.column_pattern):
+            if isinstance(entry, SkipBlank):
+                entries.append(entry)
+                continue
+            field = next(field_iter)
+            if isinstance(entry, Capture):
+                entries.append(entry)
+            else:
+                entries.append(field)
+                named_offsets.append(offset)
+        return _ColumnPattern(tuple(entries), named_offsets[0], named_offsets[-1])
 
     def _compile_matrix_query(
         self,
@@ -3263,15 +3559,25 @@ class ExcelReader:
     def _query_scan_bounds(
         worksheet: Worksheet,
         within: Rectangle | None,
+        *,
+        extra_columns: int = 0,
+        max_column: int = _OOXML_MAX_COLUMN,
     ) -> Rectangle | None:
-        """Intersect apparent worksheet bounds with an optional query window.
+        """Bound a query scan, including any space for trailing blank pattern entries.
 
         Args:
             worksheet: Worksheet whose apparent dimensions bound the scan.
             within: Optional inclusive query window.
+            extra_columns: Maximum blank columns needed beyond the last populated column.
+            max_column: Last physical column allowed by the workbook format.
         """
 
-        apparent = Rectangle(1, 1, int(worksheet.max_row), int(worksheet.max_column))
+        right = int(worksheet.max_column)
+        if within is not None and within.left > right:
+            return None
+        if extra_columns:
+            right = min(right + extra_columns, max_column)
+        apparent = Rectangle(1, 1, int(worksheet.max_row), right)
         if within is None:
             return apparent
         top = max(apparent.top, within.top)

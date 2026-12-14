@@ -48,6 +48,29 @@ when its full authored bounds lie inside that rectangle. Restricting the scan al
 resource-limit calculation. `near` selects matches with the minimum Manhattan distance from one
 A1 cell to each match rectangle. Equal-distance matches remain ambiguous.
 
+### Column patterns
+
+`TableQuery(column_pattern=...)` declares a contiguous sequence of physical columns on one header
+row. It is an alternative to the `required_headers` and `optional_headers` lists. Each string
+matches a named header using the existing normalization and aliases. `Capture(name)` requires an
+empty header cell and selects the column under the given output name. `SkipBlank()` requires an
+empty header cell and omits the column. A blank header has no stored value. Body values have no
+effect on whether these two entries match. At least one named entry is required, and normalized
+output names must be unique. Patterns define their own offsets regardless of the regular adjacency
+option. Captures and spacers can appear before, between, and after named entries.
+
+The whole pattern must fit within the worksheet grid and the optional `within` range. Discovery
+can match more than one placement and retains the existing proximity, ambiguity, and scan limits.
+`explain()` reports `column_pattern_mismatch` for a failed placement anchored by the first named
+entry. Where available, it identifies the first failing header coordinate.
+Serialized discovery reports include `column_pattern` when supplied, with strings for named
+headers, `{"name": "id"}` for captures, and `{}` for blank spacers. They include `pattern_mismatch`
+when a rejected pattern has a failing coordinate. These fields are omitted when absent.
+Extraction returns the selected columns in pattern order and retains their physical coordinates
+and typed values. Named and captured columns both participate in data-dependent body boundaries.
+A marker scope can refer to a capture by its declared name. When the named entries belong to an
+eligible native Excel Table, its authored data rows and totals handling take precedence.
+
 ## Discovery reports
 
 `ExcelReader.explain(query)` executes the same discovery path as `query_tables(query)` and returns

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+from typing import cast
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -13,14 +14,250 @@ from excel_data_reader import (
     AnalysisControl,
     BodyPolicy,
     CandidateReason,
+    Capture,
     Coordinate,
     DiagnosticCode,
     ExcelDataReaderError,
     ExcelReader,
     MatchSource,
+    Rectangle,
+    SkipBlank,
     StopMarkerEvidence,
     TableQuery,
+    to_jsonable,
 )
+
+
+@pytest.mark.parametrize(
+    ("pattern", "header", "data", "expected", "offset"),
+    [
+        (
+            (Capture("id"), SkipBlank(), SkipBlank(), Capture("id2"), "col1", "col2", "col3"),
+            (None, None, None, None, "col1", "col2", "col3"),
+            (17, "ignored", None, 18, 30, 40, 50),
+            {"id": 17, "id2": 18, "col1": 30, "col2": 40, "col3": 50},
+            25,
+        ),
+        (
+            ("col1", "col2", SkipBlank(), Capture("id"), Capture("id2")),
+            ("col1", "col2", None, None, None),
+            (30, 40, "ignored", 17, 18),
+            {"col1": 30, "col2": 40, "id": 17, "id2": 18},
+            0,
+        ),
+        (
+            (Capture("left"), "col1", Capture("middle"), "col2", Capture("right")),
+            (None, "col1", None, "col2"),
+            (17, 30, 18, 40),
+            {"left": 17, "col1": 30, "middle": 18, "col2": 40, "right": None},
+            4,
+        ),
+    ],
+)
+def test_pattern_extracts_named_and_captured_columns_in_layout_order(
+    tmp_path: Path,
+    pattern: tuple[str | Capture | SkipBlank, ...],
+    header: tuple[str | None, ...],
+    data: tuple[str | int | None, ...],
+    expected: dict[str, int | None],
+    offset: int,
+) -> None:
+    path = tmp_path / "pattern.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    header_row = offset + 2
+    for row, values in enumerate((header, data), start=header_row):
+        for col, value in enumerate(values, start=offset + 1):
+            if value is not None:
+                sheet.cell(row, col, value)
+    workbook.save(path)
+
+    with ExcelReader.open(path) as reader:
+        match = reader.query_tables(TableQuery(column_pattern=pattern)).require_one()
+        table = reader.extract(match)
+
+    assert table.records() == (expected,)
+    assert tuple(table.records()[0]) == tuple(expected)
+    assert match.bounds.left == offset + 1
+    assert match.bounds.right == offset + len(pattern)
+    for index, token in enumerate(pattern, start=offset + 1):
+        if isinstance(token, Capture):
+            column = next(column for column in table.columns if column.name == token.name)
+            assert column.raw_header is None
+            assert column.header_coordinate == Coordinate(header_row, index)
+            cell = next(cell for cell in table.rows[0].cells if cell.coordinate.column == index)
+            assert cell.coordinate == Coordinate(header_row + 1, index)
+
+
+def test_pattern_uses_existing_query_scope_and_reports_mismatch(tmp_path: Path) -> None:
+    path = tmp_path / "pattern-candidates.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    for row in (2, 7, 12):
+        sheet.cell(row, 2, "Client ID")
+        sheet.cell(row, 4, "Amount")
+        sheet.cell(row + 1, 1, row)
+    sheet["C7"] = "occupied"
+    workbook.save(path)
+    pattern = (Capture("row id"), "customer", SkipBlank(), "amount")
+    aliases = {"customer": ("client-id",)}
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(TableQuery(column_pattern=pattern, aliases=aliases))
+        with pytest.raises(ExcelDataReaderError) as error:
+            report.result.require_one()
+        assert error.value.diagnostics[0].code is DiagnosticCode.AMBIGUOUS_TABLE
+        rejected = next(candidate for candidate in report.candidates if candidate.header_row == 7)
+        assert rejected.reasons == (CandidateReason.COLUMN_PATTERN_MISMATCH,)
+        assert rejected.pattern_mismatch == Coordinate(7, 3)
+        near = TableQuery(column_pattern=pattern, aliases=aliases, near="A12")
+        assert reader.query_tables(near).require_one().range == "A12:D13"
+        within = TableQuery(column_pattern=pattern, aliases=aliases, within="B1:D5")
+        scoped = reader.explain(within)
+        assert not scoped.result.matches
+        assert scoped.candidates[0].pattern_mismatch == Coordinate(2, 1)
+        payload = to_jsonable(scoped)
+        assert payload["query"]["column_pattern"] == [{"name": "row id"}, "customer", {}, "amount"]
+        assert payload["candidates"][0]["pattern_mismatch"] == {"row": 2, "column": 1}
+        ordinary = to_jsonable(reader.explain(TableQuery(("client id", "amount"))))
+        assert "column_pattern" not in ordinary["query"]
+        assert "pattern_mismatch" not in ordinary["candidates"][0]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        TableQuery(column_pattern=()),
+        TableQuery(column_pattern=(Capture("id"), SkipBlank())),
+        TableQuery(column_pattern=("id", Capture("ID"))),
+        TableQuery(column_pattern=("id", Capture("_"))),
+        TableQuery(column_pattern=("id", cast(SkipBlank, None))),
+        TableQuery(column_pattern=("id",), optional_headers=("name",)),
+        TableQuery(("id",), column_pattern=("name",)),
+        TableQuery(column_pattern=("id", Capture("record")), aliases={"id": ("record",)}),
+    ],
+)
+def test_invalid_column_patterns_use_header_query_diagnostics(
+    messy_workbook_path: Path, query: TableQuery
+) -> None:
+    with (
+        ExcelReader.open(messy_workbook_path) as reader,
+        pytest.raises(ExcelDataReaderError) as error,
+    ):
+        reader.query_tables(query)
+    assert error.value.diagnostics[0].code is DiagnosticCode.INVALID_HEADER_QUERY
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected_ids"),
+    [
+        (BodyPolicy.until_blank_rows(1), (11, 12)),
+        (BodyPolicy.last_populated(), (11, 12, None, "END")),
+        (BodyPolicy.through_row(4), (11, 12, None)),
+        (BodyPolicy.stop_before("END", header="row id"), (11, 12)),
+        (BodyPolicy.stop_at("END", header="row id"), (11, 12, None, "END")),
+        (BodyPolicy.stop_before("spacer end", columns=("B",)), (11, 12, None, "END")),
+    ],
+)
+def test_pattern_shares_body_policies_with_regular_queries(
+    tmp_path: Path, policy: BodyPolicy, expected_ids: tuple[int | str | None, ...]
+) -> None:
+    path = tmp_path / "pattern-body.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(("name", None, None))
+    sheet.append(("R1", None, 11))
+    sheet.append((None, None, 12))
+    sheet.append((None, "not part of the body", None))
+    sheet.append((None, None, "END"))
+    sheet.append((None, "spacer end", None))
+    workbook.save(path)
+    query = TableQuery(column_pattern=("name", SkipBlank(), Capture("row id")), body=policy)
+
+    with ExcelReader.open(path) as reader:
+        table = reader.extract(reader.query_tables(query).require_one())
+
+    assert tuple(record["row id"] for record in table.records()) == expected_ids
+
+
+def test_pattern_keeps_native_table_body_and_its_totals_boundary(tmp_path: Path) -> None:
+    path = tmp_path / "pattern-native.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append((None, "id", "amount"))
+    sheet.append(("row-1", 1, 10))
+    sheet.append(("total", None, 10))
+    sheet.add_table(Table(displayName="Orders", ref="B1:C3", totalsRowCount=1))
+    workbook.save(path)
+    query = TableQuery(
+        column_pattern=(Capture("label"), "id", "amount"),
+        body=BodyPolicy.stop_before("missing marker"),
+    )
+
+    with ExcelReader.open(path) as reader:
+        match = reader.query_tables(query).require_one()
+        table = reader.extract(match)
+
+    assert match.source is MatchSource.NATIVE_TABLE
+    assert match.range == "A1:C3"
+    assert table.records() == ({"label": "row-1", "id": 1, "amount": 10},)
+
+
+def test_pattern_rejections_count_toward_candidate_limit(tmp_path: Path) -> None:
+    path = tmp_path / "pattern-limit.xlsx"
+    workbook = Workbook()
+    workbook.active.append(("name", "occupied", "name", "occupied", "name"))
+    workbook.save(path)
+    query = TableQuery(column_pattern=("name", Capture("id")))
+
+    with ExcelReader.open(path, max_candidates=2) as reader:
+        report = reader.explain(query)
+        with pytest.raises(ExcelDataReaderError) as error:
+            report.result.require_one()
+
+    assert not report.scans[0].completed
+    assert error.value.diagnostics[0].code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
+    assert error.value.diagnostics[0].address == "E1:F1"
+
+
+def test_pattern_trailing_blank_capture_does_not_expand_apparent_bounds(tmp_path: Path) -> None:
+    path = tmp_path / "pattern-trailing-blank.xlsx"
+    workbook = Workbook()
+    workbook.active.append(("name",))
+    workbook.active.append(("row",))
+    workbook.save(path)
+    query = TableQuery(column_pattern=("name", SkipBlank(), Capture("id")))
+
+    with ExcelReader.open(path, max_scan_cells=6) as reader:
+        for _ in range(2):
+            match = reader.query_tables(query).require_one()
+            assert match.range == "A1:C2"
+            assert reader.extract(match).records() == ({"name": "row", "id": None},)
+        assert reader.inventory().sheets[0].apparent_bounds == Rectangle(1, 1, 2, 1)
+        outside_grid = reader.explain(TableQuery(column_pattern=(Capture("id"), "name")))
+        assert outside_grid.candidates[0].reasons == (CandidateReason.COLUMN_PATTERN_MISMATCH,)
+        assert outside_grid.candidates[0].pattern_mismatch is None
+
+
+def test_pattern_diagnostics_include_body_rejection_for_matching_sibling(tmp_path: Path) -> None:
+    path = tmp_path / "pattern-body-rejection.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet["A3"] = "name"
+    sheet["B3"] = "occupied"
+    sheet["D3"] = "name"
+    workbook.save(path)
+    query = TableQuery(column_pattern=("name", Capture("id")), body=BodyPolicy.through_row(2))
+
+    with ExcelReader.open(path) as reader:
+        report = reader.explain(query)
+
+    assert not report.result.matches
+    assert report.candidates[0].pattern_mismatch == Coordinate(3, 2)
+    assert report.candidates[0].reasons == (
+        CandidateReason.EXPLICIT_BOTTOM_BEFORE_HEADER,
+        CandidateReason.COLUMN_PATTERN_MISMATCH,
+    )
 
 
 @pytest.fixture

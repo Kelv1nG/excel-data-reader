@@ -180,6 +180,35 @@ column in the scan rectangle. See the runnable
 
 Native Excel Tables always retain their authored boundaries.
 
+### Column patterns with blank headers
+
+Use `TableQuery(column_pattern=...)` when the table can move and its columns have a fixed layout
+relative to the named headers. Each entry represents one physical column.
+
+```python
+from excel_data_reader import BodyPolicy, Capture, ExcelReader, SkipBlank, TableQuery
+
+query = TableQuery(
+    column_pattern=("col1", "col2", SkipBlank(), Capture("id1"), Capture("id2")),
+    body=BodyPolicy.stop_before("END"),
+)
+
+with ExcelReader.open("report.xlsx") as workbook:
+    table = workbook.extract(workbook.query_tables(query).require_one())
+
+records = table.records()  # col1, col2, id1, id2
+```
+
+`SkipBlank()` matches an empty header cell and omits its column. `Capture("id1")` matches an
+empty header cell and selects the column as `id1`. Both check the header row, so a spacer can
+contain values below its header. To capture two IDs before the named columns with two spacers
+between the IDs, use `(Capture("id1"), SkipBlank(), SkipBlank(), Capture("id2"), "col1", "col2")`.
+
+The same body policies apply. For example, `BodyPolicy.until_blank_rows(2)` checks the named
+and captured columns, and `BodyPolicy.stop_before("END", header="id1")` finds a marker in a
+captured column. The pattern needs at least one named header, and `require_one()` reports ambiguity
+if more than one layout qualifies.
+
 ## Blank-separated row blocks with shared headers
 
 Use `RowBlockQuery` when several unlabeled row sections share one explicitly located header row
