@@ -14,6 +14,7 @@ from excel_data_reader import (
     MultiLevelTableMatchSet,
     MultiLevelTableQuery,
     Rectangle,
+    StopMarkerEvidence,
 )
 
 
@@ -60,6 +61,14 @@ def test_paths_and_empty_bounds():
     assert value.is_empty
     assert value.bounds == value.header_bounds
     assert MultiLevelTableData(value, ()).records() == ()
+
+
+def test_multilevel_match_keeps_optional_stop_marker_evidence():
+    value = match()
+    evidence = StopMarkerEvidence(Coordinate(4, 5), "End")
+
+    assert value.stop_marker is None
+    assert replace(value, stop_marker=evidence).stop_marker is evidence
 
 
 def test_require_one_respects_incomplete_and_ambiguous_diagnostics():

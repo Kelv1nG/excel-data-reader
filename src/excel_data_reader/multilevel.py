@@ -8,7 +8,14 @@ from types import MappingProxyType
 from typing import Any
 
 from excel_data_reader.diagnostics import Diagnostic, DiagnosticCode, ExcelDataReaderError
-from excel_data_reader.model import BodyPolicy, Coordinate, DataRow, MatchSource, Rectangle
+from excel_data_reader.model import (
+    BodyPolicy,
+    Coordinate,
+    DataRow,
+    MatchSource,
+    Rectangle,
+    StopMarkerEvidence,
+)
 from excel_data_reader.normalization import normalize_header
 
 
@@ -128,6 +135,7 @@ class MultiLevelTableMatch:
     data_start_row: int
     data_end_row: int
     diagnostics: tuple[Diagnostic, ...] = ()
+    stop_marker: StopMarkerEvidence | None = None
 
     @property
     def bounds(self) -> Rectangle:

@@ -43,13 +43,18 @@ class BodyPolicyMode(StrEnum):
     BLANK_ROWS = "blank_rows"
     LAST_POPULATED = "last_populated"
     EXPLICIT = "explicit"
+    STOP_BEFORE = "stop_before"
+    STOP_AT = "stop_at"
 
 
 class CandidateReason(StrEnum):
     OUTSIDE_WITHIN = "outside_within"
     MISSING_REQUIRED_HEADERS = "missing_required_headers"
+    COLUMN_PATTERN_MISMATCH = "column_pattern_mismatch"
     NON_ADJACENT_COLUMNS = "non_adjacent_columns"
     EXPLICIT_BOTTOM_BEFORE_HEADER = "explicit_bottom_before_header"
+    MISSING_STOP_MARKER = "missing_stop_marker"
+    AMBIGUOUS_STOP_MARKER = "ambiguous_stop_marker"
     SHADOWED_BY_NATIVE_TABLE = "shadowed_by_native_table"
     FARTHER_FROM_NEAR = "farther_from_near"
     CANDIDATE_LIMIT = "candidate_limit"
@@ -69,13 +74,16 @@ class MatrixBoundarySource(StrEnum):
 class BodyPolicy:
     """Choose how a header-discovered table body ends.
 
-    Native Excel Tables always keep their authored boundary. These policies are
-    used only for tables inferred from a worksheet header row.
+    Native Excel Tables always keep their authored boundary. Header-scoped
+    markers apply to ordinary header-inferred bodies.
     """
 
     mode: BodyPolicyMode = BodyPolicyMode.BLANK_ROWS
     blank_rows: int = 2
     bottom_row: int | None = None
+    marker: str | None = None
+    marker_columns: tuple[str, ...] | None = None
+    marker_header: str | None = None
 
     def __post_init__(self) -> None:
         """Normalize the mode and reject inconsistent boundary settings."""
@@ -88,6 +96,57 @@ class BodyPolicy:
                 raise ValueError("explicit body policy requires a positive bottom_row")
         elif self.bottom_row is not None:
             raise ValueError("bottom_row is only valid for the explicit body policy")
+
+        if self.mode in (BodyPolicyMode.STOP_BEFORE, BodyPolicyMode.STOP_AT):
+            if not isinstance(self.marker, str) or not normalize_header(self.marker):
+                raise ValueError("marker must be nonempty text after normalization")
+            if self.marker_header is not None:
+                if self.marker_columns is not None:
+                    raise ValueError("marker_header and marker_columns are mutually exclusive")
+                if not isinstance(self.marker_header, str) or not normalize_header(
+                    self.marker_header
+                ):
+                    raise ValueError("marker_header must be nonempty text after normalization")
+            columns = self._marker_columns_tuple(self.marker_columns)
+            if columns is not None:
+                normalized_columns = []
+                for column in columns:
+                    if (
+                        not isinstance(column, str)
+                        or not 1 <= len(column) <= 3
+                        or not column.isascii()
+                        or not column.isalpha()
+                        or (len(column) == 3 and column.upper() > "XFD")
+                    ):
+                        raise ValueError(f"invalid Excel marker column {column!r}")
+                    normalized_columns.append(column.upper())
+                if len(set(normalized_columns)) != len(normalized_columns):
+                    raise ValueError("marker columns must be unique")
+                object.__setattr__(self, "marker_columns", tuple(normalized_columns))
+        elif (
+            self.marker is not None
+            or self.marker_columns is not None
+            or self.marker_header is not None
+        ):
+            raise ValueError(
+                "marker, marker_columns, and marker_header require a marker body policy"
+            )
+
+    @staticmethod
+    def _marker_columns_tuple(columns: Sequence[str] | None) -> tuple[str, ...] | None:
+        """Freeze optional marker columns and reject non-sequence or empty input.
+
+        Args:
+            columns: Physical Excel column letters, or None when no letters are specified.
+        """
+
+        if columns is None:
+            return None
+        if not isinstance(columns, Sequence) or isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("marker columns must be a sequence of Excel column letters")
+        if not columns:
+            raise ValueError("marker columns must contain at least one Excel column letter")
+        return tuple(columns)
 
     @classmethod
     def until_blank_rows(cls, count: int = 2) -> BodyPolicy:
@@ -115,12 +174,66 @@ class BodyPolicy:
 
         return cls(BodyPolicyMode.EXPLICIT, bottom_row=bottom_row)
 
+    @classmethod
+    def stop_before(
+        cls, marker: str, *, columns: Sequence[str] | None = None, header: str | None = None
+    ) -> BodyPolicy:
+        """End a discovered body before the marker row and trim trailing blanks.
+
+        Omit both scopes to search every scan column.
+
+        Args:
+            marker: Authored text to match after exact normalization.
+            columns: Physical Excel columns to search, exclusive with header.
+            header: Required query header or alias whose selected column to search.
+        """
+
+        return cls(
+            BodyPolicyMode.STOP_BEFORE,
+            marker=marker,
+            marker_columns=cls._marker_columns_tuple(columns),
+            marker_header=header,
+        )
+
+    @classmethod
+    def stop_at(
+        cls, marker: str, *, columns: Sequence[str] | None = None, header: str | None = None
+    ) -> BodyPolicy:
+        """End a discovered body at the marker row, including that row.
+
+        Omit both scopes to search every scan column.
+
+        Args:
+            marker: Authored text to match after exact normalization.
+            columns: Physical Excel columns to search, exclusive with header.
+            header: Required query header or alias whose selected column to search.
+        """
+
+        return cls(
+            BodyPolicyMode.STOP_AT,
+            marker=marker,
+            marker_columns=cls._marker_columns_tuple(columns),
+            marker_header=header,
+        )
+
+
+@dataclass(frozen=True)
+class Capture:
+    """Select a column with a blank header under the supplied output name."""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class SkipBlank:
+    """Match one blank header cell without selecting its column."""
+
 
 @dataclass(frozen=True)
 class TableQuery:
     """A reusable, deterministic header-table query."""
 
-    required_headers: Sequence[str]
+    required_headers: Sequence[str] = ()
     optional_headers: Sequence[str] = ()
     aliases: Mapping[str, Sequence[str]] = field(default_factory=dict)
     sheet: str | None = None
@@ -128,9 +241,12 @@ class TableQuery:
     body: BodyPolicy = field(default_factory=BodyPolicy)
     near: Coordinate | str | None = None
     within: Rectangle | str | None = None
+    column_pattern: Sequence[str | Capture | SkipBlank] | None = field(
+        default=None, metadata={"omit_if_none": True}
+    )
 
     def __post_init__(self) -> None:
-        """Freeze header and alias sequences into deterministic immutable values."""
+        """Freeze header, alias, and pattern sequences into immutable values."""
 
         required = self._headers_tuple(self.required_headers)
         optional = self._headers_tuple(self.optional_headers)
@@ -140,6 +256,11 @@ class TableQuery:
         object.__setattr__(self, "required_headers", required)
         object.__setattr__(self, "optional_headers", optional)
         object.__setattr__(self, "aliases", MappingProxyType(aliases))
+        if self.column_pattern is not None:
+            pattern = self.column_pattern
+            object.__setattr__(
+                self, "column_pattern", (pattern,) if isinstance(pattern, str) else tuple(pattern)
+            )
 
     @staticmethod
     def _headers_tuple(values: Sequence[str] | str) -> tuple[str, ...]:
@@ -248,7 +369,7 @@ class MatrixQuery:
         aliases: Alternate exact-normalized labels keyed by a declared section.
         sheet: Optional exact worksheet name used to limit discovery.
         within: Optional finite A1 rectangle used to limit discovery and scan cost.
-        body: Boundary policy used when a section label has no vertical merge.
+        body: Blank-row, last-populated, or explicit fallback for an unmerged section label.
         header_rows: Optional one-based row override with one row per header level.
         identifier_column: Optional one-based index or Excel column letters identifying
             the row-key column.
@@ -342,6 +463,19 @@ class MatrixQuery:
         if isinstance(values, str):
             return (values,)
         return tuple(str(value) for value in values)
+
+
+def _column_index(letters: str) -> int:
+    """Convert validated uppercase Excel letters to a one-based column index.
+
+    Args:
+        letters: Validated uppercase physical column letters.
+    """
+
+    index = 0
+    for letter in letters:
+        index = index * 26 + ord(letter) - ord("A") + 1
+    return index
 
 
 def _column_letters(index: int) -> str:
@@ -457,6 +591,14 @@ class HeaderEvidence:
 
 
 @dataclass(frozen=True)
+class StopMarkerEvidence:
+    """Preserve the physical coordinate and raw authored text of a matched stop marker."""
+
+    coordinate: Coordinate
+    raw_text: str
+
+
+@dataclass(frozen=True)
 class SheetScan:
     sheet: str
     bounds: Rectangle | None
@@ -477,6 +619,8 @@ class DiscoveryCandidate:
     reasons: tuple[CandidateReason, ...] = ()
     name: str | None = None
     distance_from_near: int | None = None
+    stop_marker: StopMarkerEvidence | None = None
+    pattern_mismatch: Coordinate | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(frozen=True)
@@ -601,6 +745,7 @@ class TableMatch:
     header_row: int | None = None
     name: str | None = None
     diagnostics: tuple[Diagnostic, ...] = ()
+    stop_marker: StopMarkerEvidence | None = None
 
     @property
     def range(self) -> str:
@@ -621,8 +766,15 @@ class MatchSet:
     diagnostics: tuple[Diagnostic, ...] = ()
 
     def require_one(self) -> TableMatch:
-        """Return the sole match or raise structured not-found or ambiguity diagnostics."""
+        """Return the sole match from a complete scan or raise structured diagnostics."""
 
+        incomplete = tuple(
+            diagnostic
+            for diagnostic in self.diagnostics
+            if diagnostic.code is DiagnosticCode.SCAN_LIMIT_EXCEEDED
+        )
+        if incomplete:
+            raise ExcelDataReaderError(incomplete)
         if len(self.matches) == 1:
             return self.matches[0]
         if not self.matches:

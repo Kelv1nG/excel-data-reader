@@ -316,12 +316,57 @@ def build_legacy_scattered(output_dir: Path) -> Path:
     return path
 
 
+def build_marker_boundaries(output_dir: Path) -> Path:
+    """Create a workbook with equal blank gaps and a marker outside the table columns.
+
+    Args:
+        output_dir: Directory in which to save the workbook.
+    """
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Marker Boundaries"
+    _configure_sheet(sheet)
+    _add_title(
+        sheet,
+        "Orders — Marker Boundaries",
+        "Row 6 is an internal gap, row 8 is a separator, and D9 marks the end of orders.",
+        last_column=4,
+    )
+
+    sheet["A4"] = "Order ID"
+    sheet["B4"] = "Amount"
+    sheet["A5"] = "ORD-101"
+    sheet["B5"] = 125.5
+    sheet["A7"] = "ORD-102"
+    sheet["B7"] = 80
+    sheet["D9"] = "End of orders"
+    sheet["A10"] = "Next section"
+
+    _style_header(sheet, 4, [1, 2])
+    _style_body(sheet, "A5:B7")
+    for address in ("B5", "B7"):
+        sheet[address].number_format = '"$"#,##0.00'
+    _set_widths(sheet, {"A": 18, "B": 14, "C": 5, "D": 38})
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "marker_boundaries.xlsx"
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
 def build_all(output_dir: Path = WORKBOOK_DIR) -> tuple[Path, ...]:
+    """Build the table example workbooks and return their paths.
+
+    Args:
+        output_dir: Directory in which to save the workbooks.
+    """
     return (
         build_native_table(output_dir),
         build_scattered_headers(output_dir),
         build_named_and_headerless(output_dir),
         build_legacy_scattered(output_dir),
+        build_marker_boundaries(output_dir),
     )
 
 

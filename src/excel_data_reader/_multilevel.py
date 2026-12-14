@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from bisect import bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
 
+from excel_data_reader._stop_markers import find_stop_markers, stop_marker_diagnostic
 from excel_data_reader.diagnostics import Diagnostic, DiagnosticCode
-from excel_data_reader.model import BodyPolicy, BodyPolicyMode, Coordinate, Rectangle
+from excel_data_reader.model import (
+    BodyPolicy,
+    BodyPolicyMode,
+    Coordinate,
+    Rectangle,
+    StopMarkerEvidence,
+    _column_index,
+)
 from excel_data_reader.multilevel import (
     MultiLevelColumn,
     MultiLevelHeaderPart,
@@ -315,15 +324,18 @@ def _body_bottom(
     policy: BodyPolicy,
     value_at: Callable[[int, int], Any],
     checkpoint: Callable[[], None],
+    *,
+    stop_marker: StopMarkerEvidence | None = None,
 ) -> int:
-    """Infer the last populated row within a fully discovered structural cap.
+    """Resolve the last data row within a fully discovered structural cap.
 
     Args:
         band: Header and projected physical columns.
         hard_bottom: Inclusive last row permitted by scope and the next repetition.
-        policy: Caller-selected blank, populated, or explicit body policy.
+        policy: Caller-selected body boundary policy.
         value_at: Callback returning stored data values.
         checkpoint: Cooperative cancellation callback.
+        stop_marker: Unique marker within the candidate body, when required.
     """
 
     if policy.mode is BodyPolicyMode.EXPLICIT:
@@ -331,6 +343,16 @@ def _body_bottom(
             raise AssertionError("explicit policy requires a bottom row")
         return policy.bottom_row
     last = band.header_bounds.bottom
+    if stop_marker is not None:
+        if policy.mode is BodyPolicyMode.STOP_AT:
+            return stop_marker.coordinate.row
+        for row in range(stop_marker.coordinate.row - 1, last, -1):
+            checkpoint()
+            if any(
+                value_at(row, column.source_column) is not None for column in band.selected_columns
+            ):
+                return row
+        return last
     blanks = 0
     for row in range(last + 1, hard_bottom + 1):
         checkpoint()
@@ -352,6 +374,7 @@ def discover_sheet(
     query: MultiLevelTableQuery,
     max_candidates: int,
     checkpoint: Callable[[], None],
+    text_at: Callable[[int, int], str | None] | None = None,
 ) -> MultiLevelTableMatchSet:
     """Discover complete headers before independently bounding their data bodies.
 
@@ -363,6 +386,8 @@ def discover_sheet(
         query: Authored selectors, explicit header depth, and body policy.
         max_candidates: Remaining global candidate budget, possibly zero.
         checkpoint: Cooperative cancellation callback.
+        text_at: Optional adapter callback excluding non-text cells, formulas, and errors
+            from marker search. Without it, stored strings are eligible.
     """
 
     if query.header_depth > scan_bounds.height:
@@ -392,6 +417,19 @@ def discover_sheet(
         """
 
         return values.get((row, column))
+
+    def marker_text_at(row: int, column: int) -> str | None:
+        """Filter cached stored values before checking marker text provenance.
+
+        Args:
+            row: One-based physical row.
+            column: One-based physical column.
+        """
+
+        value = stored(row, column)
+        if not isinstance(value, str):
+            return None
+        return value if text_at is None else text_at(row, column)
 
     starts: set[int] | None = None
     for rows in rows_by_label.values():
@@ -438,8 +476,28 @@ def discover_sheet(
                 is_complete=False,
                 candidate_count=len(bands),
             )
+    scan_columns = range(scan_bounds.left, scan_bounds.right + 1)
+    marker_columns: Sequence[int] = scan_columns
+    marker_hits: tuple[StopMarkerEvidence, ...] = ()
+    if bands and query.body.marker is not None:
+        if query.body.marker_columns is not None:
+            marker_columns = tuple(
+                column
+                for column in map(_column_index, query.body.marker_columns)
+                if column in scan_columns
+            )
+        marker_hits = find_stop_markers(
+            marker=query.body.marker,
+            first_row=bands[0].header_bounds.bottom + 1,
+            last_row=scan_bounds.bottom,
+            columns=marker_columns,
+            text_at=marker_text_at,
+            checkpoint=checkpoint,
+        )
+
     signatures = [_signature(band) for band in bands]
     matches: list[MultiLevelTableMatch] = []
+    ambiguous_marker_diagnostics: dict[tuple[int, int], Diagnostic] = {}
     for index, band in enumerate(bands):
         checkpoint()
         cap = scan_bounds.bottom
@@ -464,14 +522,42 @@ def discover_sheet(
                     )
                 )
                 continue
-        bottom = _body_bottom(band, cap, query.body, stored, checkpoint)
+        first_row = band.header_bounds.bottom + 1
+        stop_marker = None
+        if query.body.marker is not None:
+            first = bisect_right(
+                marker_hits, band.header_bounds.bottom, key=lambda h: h.coordinate.row
+            )
+            end = bisect_right(marker_hits, cap, lo=first, key=lambda h: h.coordinate.row)
+            if end - first != 1:
+                key = (first, end)
+                diagnostic = ambiguous_marker_diagnostics.get(key)
+                if diagnostic is None:
+                    diagnostic = stop_marker_diagnostic(
+                        hits=marker_hits[first:end],
+                        header=Coordinate(band.header_bounds.top, band.header_bounds.left),
+                        first_row=first_row,
+                        scan_bounds=Rectangle(
+                            scan_bounds.top, scan_bounds.left, cap, scan_bounds.right
+                        ),
+                        columns=marker_columns,
+                        sheet=sheet,
+                        checkpoint=checkpoint,
+                    )
+                    if end > first:
+                        ambiguous_marker_diagnostics[key] = diagnostic
+                diagnostics.append(diagnostic)
+                continue
+            stop_marker = marker_hits[first]
+        bottom = _body_bottom(band, cap, query.body, stored, checkpoint, stop_marker=stop_marker)
         matches.append(
             MultiLevelTableMatch(
                 sheet,
                 band.header_bounds,
                 band.selected_columns,
-                band.header_bounds.bottom + 1,
+                first_row,
                 bottom,
+                stop_marker=stop_marker,
             )
         )
     return MultiLevelTableMatchSet(tuple(matches), tuple(diagnostics), candidate_count=len(bands))
